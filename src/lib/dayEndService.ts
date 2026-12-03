@@ -13,8 +13,34 @@ const LIVE_SYNC_TOPIC = 'bgcls_cash_memo_live_sync';
  * Past days are static for duplicate-detection purposes: the window for a given
  * report date is fixed once those days are over. Keep it for a full day instead
  * of re-downloading the same claims every 6 hours.
+ *
+ * The version must be bumped whenever the claim semantics change, and it is
+ * also used to discard caches written before a delete/clear.
  */
 const PAST_7_DAYS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const PAST_7_DAYS_CACHE_VERSION = 'v2';
+const PAST_7_DAYS_VERSION_KEY = 'bgcls_past_7days_version';
+
+/**
+ * Drop every cached 7-day claim map. Call after a bill is deleted/cleared so a
+ * removed claim cannot keep flagging new scans as double bills.
+ */
+export function invalidatePast7DaysCache(): void {
+  try {
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (
+        key &&
+        (key.startsWith('bgcls_past_7days_bills_') ||
+          key.startsWith('bgcls_past_7days_fetched_'))
+      ) {
+        keys.push(key);
+      }
+    }
+    keys.forEach((key) => localStorage.removeItem(key));
+  } catch (_) {}
+}
 
 /**
  * Current godown cylinder rate saved by the Staff Book. Used when the day-end
@@ -1226,6 +1252,11 @@ export async function saveDayEndReportToDatabase(payload: {
     })
   );
 
+  // Any write can change the claim set (a delete must remove a claim now, not
+  // after the cache TTL). Invalidate even on a partial save: one of the two
+  // stores may already have changed.
+  invalidatePast7DaysCache();
+
   return {
     success: savedReport || savedSettlement,
     error: savedReport || savedSettlement ? undefined : lastError,
@@ -1278,8 +1309,12 @@ export async function fetchPast7DaysBills(
   // cache instead of downloading every settlement note on each roster refresh.
   const stampKey = `bgcls_past_7days_fetched_${reportDateStr}_${daysBack}`;
   try {
+    // A cache written by an older build (or before a delete) may contain claims
+    // that no longer exist. Only trust it when it carries the current version.
+    const versionOk =
+      localStorage.getItem(PAST_7_DAYS_VERSION_KEY) === PAST_7_DAYS_CACHE_VERSION;
     const stamp = Number(localStorage.getItem(stampKey) || 0);
-    if (stamp > 0 && Date.now() - stamp < PAST_7_DAYS_CACHE_TTL_MS) {
+    if (versionOk && stamp > 0 && Date.now() - stamp < PAST_7_DAYS_CACHE_TTL_MS) {
       return getLocalPast7DaysBills(reportDateStr);
     }
   } catch (_) {}
@@ -1328,6 +1363,7 @@ export async function fetchPast7DaysBills(
             JSON.stringify(result)
           );
           localStorage.setItem(stampKey, String(Date.now()));
+          localStorage.setItem(PAST_7_DAYS_VERSION_KEY, PAST_7_DAYS_CACHE_VERSION);
         } catch (_) {}
         return result;
       }
@@ -1372,6 +1408,7 @@ export async function fetchPast7DaysBills(
       try {
         localStorage.setItem(`bgcls_past_7days_bills_${reportDateStr}`, JSON.stringify(result));
         localStorage.setItem(stampKey, String(Date.now()));
+        localStorage.setItem(PAST_7_DAYS_VERSION_KEY, PAST_7_DAYS_CACHE_VERSION);
       } catch (_) {}
     }
   } catch (err) {

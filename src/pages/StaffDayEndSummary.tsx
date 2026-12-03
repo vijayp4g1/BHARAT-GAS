@@ -55,6 +55,7 @@ import {
   dayEndEntrySignature,
   fetchPast7DaysBills,
   getLocalPast7DaysBills,
+  invalidatePast7DaysCache,
   formatDuplicateClaimNotice,
   getWorkingDraftKey,
   filterEntriesCrossDateDuplicates,
@@ -812,12 +813,9 @@ export const StaffDayEndSummary: React.FC = () => {
 
   // Count how many bills in the current list are double-bills from other delivery boys
   const duplicateScamCount = useMemo(() => {
-    return entries.filter((e) => {
-      const claimant = e.duplicate_of_agent 
-        ? { agentName: e.duplicate_of_agent }
-        : crossAgentClaimedMap[numberKey(e.consumer_number)];
-      return !!claimant;
-    }).length;
+    // The live claim map is authoritative. A stored `duplicate_of_agent` can be
+    // stale after the source bill is deleted, so it must not drive the alert.
+    return entries.filter((e) => !!crossAgentClaimedMap[numberKey(e.consumer_number)]).length;
   }, [entries, crossAgentClaimedMap]);
 
   // Global duplicate scam map across ALL delivery boys for the active date
@@ -844,7 +842,7 @@ export const StaffDayEndSummary: React.FC = () => {
                 agentName,
                 reportDate: report.report_date,
                 scannedAt: entry.scanned_at,
-                duplicateOfAgent: entry.duplicate_of_agent,
+                duplicateOfAgent: crossAgentClaimedMap[clean]?.agentName,
                 reportUpdatedAt: report.updated_at,
               });
             }
@@ -854,7 +852,7 @@ export const StaffDayEndSummary: React.FC = () => {
     });
 
     return billOccurrences;
-  }, [rosterSummaries, reportDate]);
+  }, [rosterSummaries, reportDate, crossAgentClaimedMap]);
 
   // Compute duplicate scam statistics per delivery boy for the roster view
   // Correctly attributes scam count ONLY to the secondary / duplicate submitters (not the original legitimate boy)
@@ -891,10 +889,13 @@ export const StaffDayEndSummary: React.FC = () => {
           const otherOccurrences = occurrences.filter(
             (o) => o.agentName.trim().toUpperCase() !== normName
           );
+          // A stored duplicate flag is only valid while the claim still exists
+          // in the live past-7-days map. After a delete it must stop counting.
+          const livePastClaim = past7DaysBillsMap ? past7DaysBillsMap[clean] : undefined;
 
-          if (otherOccurrences.length > 0 || entry.duplicate_of_agent) {
-            // 2. If entry explicitly has duplicate_of_agent, this entry is definitely a scam duplicate!
-            if (entry.duplicate_of_agent) {
+          if (otherOccurrences.length > 0 || (entry.duplicate_of_agent && livePastClaim)) {
+            // 2. If the live past claim still exists, this entry is a scam duplicate.
+            if (entry.duplicate_of_agent && livePastClaim) {
               count++;
               dupWithSet.add(entry.duplicate_of_agent);
               return;
@@ -2012,7 +2013,8 @@ export const StaffDayEndSummary: React.FC = () => {
 
     // Anti-Fraud Warning Guard: Check if there are duplicate bills claimed (today or last 7 days)
     const duplicateList = entries.filter((e) => {
-      return e.duplicate_of_agent || crossAgentClaimedMap[numberKey(e.consumer_number)];
+      // Use the live claim map; a stored duplicate flag may be stale after a delete.
+      return !!crossAgentClaimedMap[numberKey(e.consumer_number)];
     });
 
     if (duplicateList.length > 0) {
@@ -2717,6 +2719,7 @@ export const StaffDayEndSummary: React.FC = () => {
       }));
 
       // Background refresh only: the deletion is already saved and verified.
+      invalidatePast7DaysCache();
       void loadRosterData(reportDate, true);
 
       toast.success(`Removed #${itemToRemove.consumer_number} & synced to database!`);
@@ -2868,6 +2871,7 @@ export const StaffDayEndSummary: React.FC = () => {
         },
       }));
 
+      invalidatePast7DaysCache();
       void loadRosterData(reportDate, true);
       toast.success(`Cleared all bills for ${selectedBoy.name} & updated database!`);
     } catch (err: any) {
@@ -4355,9 +4359,10 @@ export const StaffDayEndSummary: React.FC = () => {
               <div className="space-y-2 pr-0.5">
                 {displayedEntries.map((item, index) => {
                   const originalIndex = entries.findIndex((e) => e.consumer_number === item.consumer_number);
-                  const otherClaimant = item.duplicate_of_agent
-                    ? { agentName: item.duplicate_of_agent, date: item.duplicate_claimed_date }
-                    : crossAgentClaimedMap[numberKey(item.consumer_number)];
+                  // Only the live claim map counts. A stored duplicate flag can
+                  // outlive the claim it points to (e.g. after the source bill
+                  // was deleted), which kept showing a false scam alert.
+                  const otherClaimant = crossAgentClaimedMap[numberKey(item.consumer_number)];
 
                   return (
                     <div
