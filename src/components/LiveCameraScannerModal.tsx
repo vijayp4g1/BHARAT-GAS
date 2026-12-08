@@ -1042,9 +1042,12 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
-    // 0.8 keeps the dot-matrix pins readable while keeping the upload small
-    // (0.97 made every scan heavy on mobile data and slower to send).
-    return canvas.toDataURL('image/jpeg', 0.8);
+    // WebP is ~30–50% smaller than JPEG at the same visual quality and the
+    // Gemini API accepts it. Fall back to JPEG where the browser cannot encode
+    // WebP (older Safari).
+    const webp = canvas.toDataURL('image/webp', 0.7);
+    if (webp.startsWith('data:image/webp')) return webp;
+    return canvas.toDataURL('image/jpeg', 0.7);
   };
 
   // A cached bundle can outlive a Gemini model. When the API says the model was

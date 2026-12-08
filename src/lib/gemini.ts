@@ -43,8 +43,8 @@ const SCAN_RACE_PLAN: Array<{
 ];
 
 const SCAN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const SCAN_ATTEMPT_TIMEOUT_MS = 10_000;
-const SCAN_TOTAL_DEADLINE_MS = 12_000;
+const SCAN_ATTEMPT_TIMEOUT_MS = 8_000;
+const SCAN_TOTAL_DEADLINE_MS = 8_000;
 
 function isTransientStatus(status: number): boolean {
   return status === -1 || SCAN_RETRYABLE_STATUSES.has(status);
@@ -61,7 +61,8 @@ export function warmUpScanModel(): void {
     `https://generativelanguage.googleapis.com/v1beta/models/${CHEAP_SCAN_MODEL}:generateContent?key=${apiKey}`,
     {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      // Simple request (no CORS preflight); the API parses the JSON body.
+      headers: { 'Content-Type': 'text/plain' },
       body: JSON.stringify({
         contents: [{ parts: [{ text: 'ok' }] }],
         generationConfig: { maxOutputTokens: 1, temperature: 0 },
@@ -224,8 +225,8 @@ export async function enhanceImageForOcr(
 ): Promise<string | null> {
   try {
     const { data, mimeType } = await preprocessImage(imageSource, {
-      maxDimension: 1280,
-      quality: 0.85,
+      maxDimension: 1024,
+      quality: 0.75,
       grayscale: true,
       contrast: 1.7,
     });
@@ -370,6 +371,8 @@ export async function scanBillWithGemini(
       };
     };
 
+    const startedAt = Date.now();
+
     // Hedged race: start the primary now, the backup after a short delay if the
     // primary is still working. The first valid answer wins; the slow/losing
     // request is aborted so it does not waste quota.
@@ -424,7 +427,10 @@ export async function scanBillWithGemini(
               `https://generativelanguage.googleapis.com/v1beta/models/${attempt.model}:generateContent?key=${apiKey}`,
               {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                // `text/plain` is CORS-safelisted, so the browser skips the
+                // OPTIONS preflight. The Gemini API still parses the JSON body
+                // (verified), which saves a round trip per scan.
+                headers: { 'Content-Type': 'text/plain' },
                 body: JSON.stringify(buildRequestBody(attempt.thinking)),
                 signal: controller.signal,
               }
@@ -483,6 +489,9 @@ export async function scanBillWithGemini(
 
     const response = raced.response;
     const usedModel = raced.model;
+    console.log(
+      `[AI Scanner] race ${Date.now() - startedAt}ms via ${usedModel || 'none'}`
+    );
 
     if (!response) {
       // Turn raw provider JSON into an actionable message for rotated/invalid keys.
@@ -537,6 +546,10 @@ export async function scanBillWithGemini(
       const parsed = JSON.parse(cleanJsonStr);
       consumerNumber = parsed.consumerNumber ? String(parsed.consumerNumber).trim() : '';
       consumerName = parsed.consumerName ? String(parsed.consumerName).trim() : '';
+      // Some models encode "unreadable" as the literal string "null"/"N/A".
+      // Treat those as no number so the enhanced re-read can run instead of
+      // failing with "invalid digits".
+      if (/^(null|undefined|n\/a|none|-)$/i.test(consumerNumber)) consumerNumber = '';
     } catch (parseErr) {
       console.warn('JSON parse fallback active for Gemini output:', responseText);
       const numMatch = responseText.match(/Cons\s*No\s*:?\s*(\d{1,12})/i) || responseText.match(/\b\d{1,12}\b/);
