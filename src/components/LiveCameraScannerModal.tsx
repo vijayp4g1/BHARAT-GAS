@@ -14,7 +14,7 @@ import {
   WifiOff
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { scanBillWithGemini, enhanceImageForOcr, warmUpScanModel } from '../lib/gemini';
+import { scanBillWithGemini, enhanceImageForOcr, warmUpScanModel, isSlowConnection } from '../lib/gemini';
 import { matchConsumerWithDatabase, areNamesSimilar, findConsumersByAmbiguousVariants } from '../lib/consumerMatcher';
 import { DISTRIBUTOR_BLACKLIST, normalizeDigits, numberKey, isAddableConsumerNumber } from '../lib/scanUtils';
 
@@ -1021,9 +1021,9 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       }
     }
 
-    // 1024px is still enough to read the broken 8/6/0 dot-matrix pins, but it
-    // uploads much faster than a 1280px/0.97 frame on mobile data.
-    const maxDim = 1024;
+    // 800px is still enough to read the broken 8/6/0 dot-matrix pins, and it
+    // uploads much faster than a 1280px frame on mobile data.
+    const maxDim = 800;
     let targetW = sw;
     let targetH = sh;
     if (targetW > maxDim || targetH > maxDim) {
@@ -1045,9 +1045,9 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     // WebP is ~30–50% smaller than JPEG at the same visual quality and the
     // Gemini API accepts it. Fall back to JPEG where the browser cannot encode
     // WebP (older Safari).
-    const webp = canvas.toDataURL('image/webp', 0.7);
+    const webp = canvas.toDataURL('image/webp', 0.65);
     if (webp.startsWith('data:image/webp')) return webp;
-    return canvas.toDataURL('image/jpeg', 0.7);
+    return canvas.toDataURL('image/jpeg', 0.65);
   };
 
   // A cached bundle can outlive a Gemini model. When the API says the model was
@@ -1134,7 +1134,7 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
         setActiveScanFailAlert({
           type: 'NOT_DETECTED',
           reason: retryable
-            ? `AI is temporarily busy. The bill was NOT added — tap Retry in a few seconds.`
+            ? `${first.error} The bill was NOT added.`
             : `AI could not read this bill: ${first.error}. The bill was NOT added — rescan it.`,
         });
         toast.error(`AI Notice: ${first.error}`, { id: 'scan-snap' });
@@ -1143,12 +1143,12 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
         recordFailedScan(
           '',
           retryable
-            ? 'AI temporarily busy — tap Retry'
+            ? `AI temporarily unavailable (${first.error})`
             : `AI could not read the bill (${first.error})`
         );
         setStatusText(
           retryable
-            ? 'AI busy — tap Retry in a few seconds'
+            ? first.error
             : 'AI could not read this bill — tap Retry or rescan it'
         );
         return;
@@ -1188,7 +1188,20 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       }
 
       // No number detected on the first pass — try one enhanced re-read before
-      // asking the operator to retry.
+      // asking the operator to retry. On a slow connection a second upload is
+      // slower than typing the number, and it competes for the same bandwidth.
+      if (isSlowConnection()) {
+        playWarningAlarm();
+        setActiveScanFailAlert({
+          type: 'NOT_DETECTED',
+          reason:
+            'Cons No: not detected. Your internet is slow, so typing the number below is faster than another image upload.',
+        });
+        recordFailedScan('', 'Cons No not detected — type manually (slow connection)');
+        setStatusText('Cons No not detected — tap Skip and type it below');
+        return;
+      }
+
       setStatusText('Re-reading faint print (enhanced)...');
       toast.loading('Re-reading faint print...', { id: 'scan-snap' });
       const enhanced = await enhanceImageForOcr(imageInput);
@@ -1204,19 +1217,19 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
           setActiveScanFailAlert({
             type: 'NOT_DETECTED',
             reason: retryable
-              ? `AI is temporarily busy. The bill was NOT added — tap Retry in a few seconds.`
+              ? `${retry.error} The bill was NOT added.`
               : `AI could not read this bill: ${retry.error}. The bill was NOT added — rescan it.`,
           });
           toast.error(`AI Notice: ${retry.error}`, { id: 'scan-snap' });
           recordFailedScan(
             '',
             retryable
-              ? 'AI temporarily busy — tap Retry'
+              ? `AI temporarily unavailable (${retry.error})`
               : `AI could not read the bill (${retry.error})`
           );
           setStatusText(
             retryable
-              ? 'AI busy — tap Retry in a few seconds'
+              ? retry.error
               : 'AI could not read this bill — tap Retry or rescan it'
           );
           return;

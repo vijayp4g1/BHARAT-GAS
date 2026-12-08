@@ -51,6 +51,27 @@ function isTransientStatus(status: number): boolean {
 }
 
 /**
+ * True when the phone's connection is too slow to upload the bill twice.
+ * On these connections the hedged backup request competes for bandwidth and
+ * makes both uploads slower, so OCR uses a single request instead.
+ */
+export function isSlowConnection(): boolean {
+  try {
+    const nav = navigator as any;
+    const conn = nav.connection || nav.mozConnection || nav.webkitConnection;
+    if (!conn) return false;
+    const type = String(conn.effectiveType || '');
+    if (type === 'slow-2g' || type === '2g') return true;
+    if (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 1.0) {
+      return true;
+    }
+    return false;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
  * Fire-and-forget warm-up so the first real scan does not pay the connection /
  * model cold-start cost. Called when the scanner opens.
  */
@@ -128,7 +149,7 @@ async function preprocessImage(
   imageSource: File | Blob | string,
   options: PreprocessOptions = {}
 ): Promise<{ data: string; mimeType: string }> {
-  const { maxDimension = 1536, quality = 0.85, grayscale = false, contrast = 1 } = options;
+  const { maxDimension = 1280, quality = 0.8, grayscale = false, contrast = 1 } = options;
 
   // Already a base64 data URL and no pixel processing requested → use as-is.
   if (
@@ -225,8 +246,8 @@ export async function enhanceImageForOcr(
 ): Promise<string | null> {
   try {
     const { data, mimeType } = await preprocessImage(imageSource, {
-      maxDimension: 1024,
-      quality: 0.75,
+      maxDimension: 800,
+      quality: 0.7,
       grayscale: true,
       contrast: 1.7,
     });
@@ -371,6 +392,12 @@ export async function scanBillWithGemini(
       };
     };
 
+    const slowConnection = isSlowConnection();
+    // Slow upload: one request only (the backup would split the bandwidth and
+    // make both uploads slower) and a longer timeout to let it finish.
+    const racePlan = slowConnection ? SCAN_RACE_PLAN.slice(0, 1) : SCAN_RACE_PLAN;
+    const attemptTimeoutMs = slowConnection ? 15_000 : SCAN_ATTEMPT_TIMEOUT_MS;
+    const totalDeadlineMs = slowConnection ? 17_000 : SCAN_TOTAL_DEADLINE_MS;
     const startedAt = Date.now();
 
     // Hedged race: start the primary now, the backup after a short delay if the
@@ -418,7 +445,7 @@ export async function scanBillWithGemini(
         controllers.push(controller);
         const timeoutId = setTimeout(
           () => controller.abort(),
-          SCAN_ATTEMPT_TIMEOUT_MS
+          attemptTimeoutMs
         );
 
         (async () => {
@@ -474,17 +501,34 @@ export async function scanBillWithGemini(
           } finally {
             clearTimeout(timeoutId);
             pending--;
-            if (!settled && started >= SCAN_RACE_PLAN.length && pending === 0) {
+            if (!settled && started >= racePlan.length && pending === 0) {
+              if (!lastError) {
+                lastError = 'request timed out';
+                lastStatus = -1;
+                hadTransient = true;
+              }
               finish(null);
             }
           }
         })();
       };
 
-      SCAN_RACE_PLAN.forEach((attempt) => {
+      racePlan.forEach((attempt) => {
         timers.push(setTimeout(() => launch(attempt), attempt.delayMs));
       });
-      timers.push(setTimeout(() => finish(null), SCAN_TOTAL_DEADLINE_MS));
+      timers.push(
+        setTimeout(() => {
+          if (settled) return;
+          // The deadline can fire while a request is still in flight. Record a
+          // real reason so the UI never shows an empty "Gemini API error:".
+          if (!lastError) {
+            lastError = 'request timed out';
+            lastStatus = -1;
+            hadTransient = true;
+          }
+          finish(null);
+        }, totalDeadlineMs)
+      );
     });
 
     const response = raced.response;
@@ -513,14 +557,17 @@ export async function scanBillWithGemini(
           consumerNumber: '',
           consumerName: '',
           found: false,
-          error: 'Gemini is busy right now (high demand).',
+          error: slowConnection
+            ? 'AI did not respond in time on this slow connection. Type the number below (faster) or tap Retry.'
+            : 'Gemini is busy right now (high demand).',
           retryable: true,
         };
       }
-      const shortError =
-        raced.lastError.length > 220
+      const shortError = raced.lastError
+        ? raced.lastError.length > 220
           ? `${raced.lastError.slice(0, 220)}…`
-          : raced.lastError;
+          : raced.lastError
+        : 'request timed out';
       return {
         consumerNumber: '',
         consumerName: '',
