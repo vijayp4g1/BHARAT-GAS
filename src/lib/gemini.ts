@@ -3,6 +3,8 @@ export interface GeminiOcrResult {
   consumerName: string;
   found: boolean;
   error?: string;
+  /** True when the provider was temporarily unavailable (429/5xx/timeout). */
+  retryable?: boolean;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -18,11 +20,46 @@ export interface GeminiOcrResult {
 /*  Thinking is "minimal" for normal OCR; only the no-digits retry uses low.  */
 /*  Thinking tokens are billed at the (expensive) output rate.                */
 /*                                                                            */
-/*  Bill scanning is locked to gemini-3.1-flash-lite in getScanModelCandidates;*/
-/*  do not add an env override or fallback model.                             */
+/*  Bill scanning starts on gemini-3.1-flash-lite. If that model is temporarily
+ *  unavailable (HTTP 429/5xx/timeout), the same request falls back to the other
+ *  cheap vision-capable Flash-Lite models. Normal scans never touch the
+ *  fallbacks, so the cheapest price is preserved.                              */
 /* -------------------------------------------------------------------------- */
 
 export const CHEAP_SCAN_MODEL = 'gemini-3.1-flash-lite';
+
+/**
+ * Availability fallbacks for bill OCR. They are only used when the primary
+ * model returns a transient error (overload / rate limit / timeout).
+ */
+const SCAN_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
+
+const SCAN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+const SCAN_ATTEMPT_TIMEOUT_MS = 15_000;
+const SCAN_TOTAL_DEADLINE_MS = 35_000;
+const SCAN_MAX_RETRIES_PER_MODEL = 2;
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+function isTransientStatus(status: number): boolean {
+  return status === -1 || SCAN_RETRYABLE_STATUSES.has(status);
+}
+
+/** Honor a short Retry-After header, capped so a scan never waits too long. */
+function retryAfterMs(res: Response): number {
+  const raw = res.headers.get('retry-after');
+  if (!raw) return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(5000, seconds * 1000);
+  const at = Date.parse(raw);
+  if (Number.isFinite(at)) return Math.min(5000, Math.max(0, at - Date.now()));
+  return 0;
+}
+
+function backoffMs(attempt: number): number {
+  const base = Math.min(4000, 600 * 2 ** attempt);
+  return base + Math.floor(Math.random() * 250);
+}
 
 /** Model used for Smart Dispatch / Smart Route (was gemini-3.6-flash). */
 export const CHEAP_AGENT_MODEL = 'gemini-3.5-flash-lite';
@@ -35,9 +72,8 @@ const MODEL_PRICE_PER_MILLION: Record<string, { input: number; output: number }>
 };
 
 export function getScanModelCandidates(): string[] {
-  // Bill scanning is deliberately locked to this one model. No override, no
-  // fallback model: changing it must be an explicit code change.
-  return [CHEAP_SCAN_MODEL];
+  // Primary first; the rest are only reached when it is unavailable.
+  return [CHEAP_SCAN_MODEL, ...SCAN_FALLBACK_MODELS];
 }
 
 function getGeminiApiKey(): string | null {
@@ -330,56 +366,70 @@ export async function scanBillWithGemini(
       };
     };
 
-    // Try the cheapest model first. For each model we attempt the modern
-    // thinkingLevel parameter, then retry without it for older model versions.
-    const attempts: Array<{ model: string; thinking: 'level' | 'none' }> = [];
-    for (const model of getScanModelCandidates()) {
-      attempts.push({ model, thinking: 'level' });
-      attempts.push({ model, thinking: 'none' });
-    }
-
+    // Walk the model chain. Each model gets a few retries on transient
+    // failures (429/5xx/timeout), then the next model is tried. A bad request
+    // shape (400/404/415/422) drops thinkingConfig and retries once.
+    const models = getScanModelCandidates();
+    const startedAt = Date.now();
     let response: Response | null = null;
     let usedModel = '';
     let lastError = '';
-    let failedModel = '';
-    let failedStatus = 0;
+    let lastStatus = 0;
+    let keyRejected = false;
 
-    for (const attempt of attempts) {
-      // Only drop thinkingConfig when the API rejected the request shape
-      // (400/404/415/422). Retrying the same model after a 429/5xx/network
-      // failure just doubles the wait, so move straight to the next model.
-      if (
-        attempt.thinking === 'none' &&
-        attempt.model === failedModel &&
-        failedStatus !== 0 &&
-        ![400, 404, 415, 422].includes(failedStatus)
-      ) {
-        continue;
-      }
+    outer: for (const model of models) {
+      let thinking: 'level' | 'none' = 'level';
+      let retries = 0;
 
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 20_000);
-      try {
-        const res = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${attempt.model}:generateContent?key=${apiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(buildRequestBody(attempt.thinking)),
-            signal: controller.signal,
-          }
-        );
+      while (true) {
+        if (Date.now() - startedAt > SCAN_TOTAL_DEADLINE_MS) {
+          if (!lastError) lastError = 'AI request timed out';
+          lastStatus = lastStatus || -1;
+          break outer;
+        }
 
-        if (res.ok) {
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), SCAN_ATTEMPT_TIMEOUT_MS);
+        let res: Response | null = null;
+        try {
+          res = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(buildRequestBody(thinking)),
+              signal: controller.signal,
+            }
+          );
+        } catch (networkErr: any) {
+          lastError =
+            networkErr?.name === 'AbortError'
+              ? 'request timed out'
+              : networkErr?.message || 'network error';
+          lastStatus = -1;
+        } finally {
+          clearTimeout(timeoutId);
+        }
+
+        if (res?.ok) {
           response = res;
-          usedModel = attempt.model;
-          break;
+          usedModel = model;
+          break outer;
+        }
+
+        if (!res) {
+          // Network failure / timeout: retry the same model with backoff.
+          if (retries < SCAN_MAX_RETRIES_PER_MODEL) {
+            await sleep(backoffMs(retries));
+            retries++;
+            continue;
+          }
+          break; // next model
         }
 
         const errText = await res.text();
         lastError = `${res.status} - ${errText}`;
-        failedModel = attempt.model;
-        failedStatus = res.status;
+        lastStatus = res.status;
 
         // Stop hammering the API if the key itself is rejected.
         if (
@@ -387,26 +437,55 @@ export async function scanBillWithGemini(
           res.status === 403 ||
           /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(errText)
         ) {
+          keyRejected = true;
+          break outer;
+        }
+
+        // Unsupported request shape for this model: retry once without
+        // thinkingConfig, then move to the next model.
+        if ([400, 404, 415, 422].includes(res.status)) {
+          if (thinking === 'level') {
+            thinking = 'none';
+            continue;
+          }
           break;
         }
-      } catch (networkErr: any) {
-        lastError =
-          networkErr?.name === 'AbortError'
-            ? 'request timed out'
-            : networkErr?.message || 'network error';
-        failedModel = attempt.model;
-        failedStatus = -1;
-      } finally {
-        clearTimeout(timeoutId);
+
+        // Overload / rate limit: retry the same model with backoff, honoring
+        // a short Retry-After, then fall back to the next model.
+        if (isTransientStatus(res.status) && retries < SCAN_MAX_RETRIES_PER_MODEL) {
+          const wait = Math.max(retryAfterMs(res), backoffMs(retries));
+          await sleep(wait);
+          retries++;
+          continue;
+        }
+
+        break; // next model
       }
     }
 
     if (!response) {
       // Turn raw provider JSON into an actionable message for rotated/invalid keys.
-      if (/^(401|403)\b|API_KEY_INVALID|API key not valid|API key expired|PERMISSION_DENIED/i.test(lastError)) {
+      if (keyRejected) {
         throw new Error('AI key rejected — update VITE_GEMINI_API_KEY and redeploy');
       }
-      throw new Error(`Gemini API error: ${lastError}`);
+      if (isTransientStatus(lastStatus)) {
+        return {
+          consumerNumber: '',
+          consumerName: '',
+          found: false,
+          error: 'Gemini is busy right now (high demand).',
+          retryable: true,
+        };
+      }
+      const shortError =
+        lastError.length > 220 ? `${lastError.slice(0, 220)}…` : lastError;
+      return {
+        consumerNumber: '',
+        consumerName: '',
+        found: false,
+        error: `Gemini API error: ${shortError}`,
+      };
     }
 
     const resData = await response.json();

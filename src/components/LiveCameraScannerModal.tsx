@@ -1075,15 +1075,27 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
 
       if (first.error) {
         playWarningAlarm();
+        const retryable = first.retryable === true;
         setActiveScanFailAlert({
           type: 'NOT_DETECTED',
-          reason: `AI could not read this bill: ${first.error}. The bill was NOT added — rescan it.`,
+          reason: retryable
+            ? `AI is temporarily busy. The bill was NOT added — tap Retry in a few seconds.`
+            : `AI could not read this bill: ${first.error}. The bill was NOT added — rescan it.`,
         });
         toast.error(`AI Notice: ${first.error}`, { id: 'scan-snap' });
         // Previously this path recorded nothing, so every timeout/quota/network
         // failure silently vanished from the "bills not added" guard.
-        recordFailedScan('', `AI could not read the bill (${first.error})`);
-        setStatusText('AI could not read this bill — tap Retry or rescan it');
+        recordFailedScan(
+          '',
+          retryable
+            ? 'AI temporarily busy — tap Retry'
+            : `AI could not read the bill (${first.error})`
+        );
+        setStatusText(
+          retryable
+            ? 'AI busy — tap Retry in a few seconds'
+            : 'AI could not read this bill — tap Retry or rescan it'
+        );
         return;
       }
 
@@ -1127,6 +1139,29 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       const enhanced = await enhanceImageForOcr(imageInput);
       if (enhanced) {
         const retry = await scanBillWithGemini(enhanced, { thinkingLevel: 'low' });
+        if (retry.error) {
+          playWarningAlarm();
+          const retryable = retry.retryable === true;
+          setActiveScanFailAlert({
+            type: 'NOT_DETECTED',
+            reason: retryable
+              ? `AI is temporarily busy. The bill was NOT added — tap Retry in a few seconds.`
+              : `AI could not read this bill: ${retry.error}. The bill was NOT added — rescan it.`,
+          });
+          toast.error(`AI Notice: ${retry.error}`, { id: 'scan-snap' });
+          recordFailedScan(
+            '',
+            retryable
+              ? 'AI temporarily busy — tap Retry'
+              : `AI could not read the bill (${retry.error})`
+          );
+          setStatusText(
+            retryable
+              ? 'AI busy — tap Retry in a few seconds'
+              : 'AI could not read this bill — tap Retry or rescan it'
+          );
+          return;
+        }
         if (retry.found && retry.consumerNumber) {
           const recovered = await processMatchedConsumerNumber(
             retry.consumerNumber,
