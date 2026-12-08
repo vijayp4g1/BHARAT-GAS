@@ -14,7 +14,7 @@ import {
   WifiOff
 } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { scanBillWithGemini, enhanceImageForOcr } from '../lib/gemini';
+import { scanBillWithGemini, enhanceImageForOcr, warmUpScanModel } from '../lib/gemini';
 import { matchConsumerWithDatabase, areNamesSimilar, findConsumersByAmbiguousVariants } from '../lib/consumerMatcher';
 import { DISTRIBUTOR_BLACKLIST, normalizeDigits, numberKey, isAddableConsumerNumber } from '../lib/scanUtils';
 
@@ -213,6 +213,12 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
   const cameraRequestRef = useRef<number>(0);
   const failedScanIdRef = useRef<number>(0);
   const pendingUnreadRetakeRef = useRef<string[]>([]);
+
+  // Prime the Gemini connection/model while the operator frames the first bill,
+  // so the first real scan does not pay the cold-start cost.
+  useEffect(() => {
+    if (navigator.onLine) warmUpScanModel();
+  }, []);
 
   // Monitor network online/offline state
   useEffect(() => {
@@ -1015,9 +1021,9 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       }
     }
 
-    // Keep enough pixels for faint dot-matrix print. 1280 wide keeps the broken
-    // 8/6/0 pin dots readable; the crop is still a tiny image for Gemini.
-    const maxDim = 1280;
+    // 1024px is still enough to read the broken 8/6/0 dot-matrix pins, but it
+    // uploads much faster than a 1280px/0.97 frame on mobile data.
+    const maxDim = 1024;
     let targetW = sw;
     let targetH = sh;
     if (targetW > maxDim || targetH > maxDim) {
@@ -1036,9 +1042,9 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
-    // 0.9 keeps dot-matrix pin dots readable while cutting the upload size
-    // (0.97 made every scan heavier on mobile data and slower to send).
-    return canvas.toDataURL('image/jpeg', 0.9);
+    // 0.8 keeps the dot-matrix pins readable while keeping the upload small
+    // (0.97 made every scan heavy on mobile data and slower to send).
+    return canvas.toDataURL('image/jpeg', 0.8);
   };
 
   /**

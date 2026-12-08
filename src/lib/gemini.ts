@@ -10,62 +10,73 @@ export interface GeminiOcrResult {
 /* -------------------------------------------------------------------------- */
 /*  Model & pricing configuration                                             */
 /*                                                                            */
-/*  OCR only needs vision + a short JSON answer, so the low-latency Flash-Lite */
-/*  tier is the right choice. Published prices, USD per 1M tokens:            */
+/*  OCR only needs vision + a short JSON answer, so use the low-latency        */
+/*  Flash-Lite tier. Published prices, USD per 1M tokens:                     */
 /*                                                                            */
 /*    gemini-3.5-flash-lite ............ $0.30 input / $2.50 output (free tier)*/
 /*    gemini-3.1-flash-lite ............ $0.25 input / $1.50 output (free tier)*/
-/*    gemini-2.5-flash-lite ............ $0.10 input / $0.40 output            */
 /*                                                                            */
-/*  Primary is the newer 3.5 Flash-Lite: stronger OCR, so the enhanced second  */
-/*  pass is needed less often (that re-read is what usually makes a scan feel  */
-/*  slow). 3.1 Flash-Lite is the fast, cheap fallback when 3.5 is unavailable. */
-/*  Thinking stays off/minimal — OCR does not need it and thinking tokens add  */
-/*  latency plus output cost.                                                 */
+/*  The provider routes requests unevenly: the same model can answer in ~1s   */
+/*  or stall for 6–10s. So OCR "hedges": the primary starts immediately and   */
+/*  the backup starts 1s later only if the primary is still working. The      */
+/*  first valid answer wins. This keeps scans at ~1–2s instead of waiting on  */
+/*  one slow/overloaded model. Non-lite Flash models are NOT used — they      */
+/*  think by default and take 20–150s for this tiny OCR task.                 */
 /* -------------------------------------------------------------------------- */
 
-export const CHEAP_SCAN_MODEL = 'gemini-3.5-flash-lite';
+export const CHEAP_SCAN_MODEL = 'gemini-flash-lite-latest';
 
 /**
- * Availability fallbacks for bill OCR, tried only when the model above returns
- * a transient error (overload / rate limit / timeout).
+ * Hedged OCR plan. The primary starts immediately; the backup starts after the
+ * delay only if no answer has arrived. First successful response wins.
  */
-const SCAN_FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'];
-
-/**
- * Thinking preference per model. 3.5 Flash-Lite is fastest with thinking off;
- * 3.1 Flash-Lite needs an explicit minimal level to avoid dynamic thinking.
- */
-const SCAN_THINKING_PREFERENCE: Record<string, 'level' | 'none'> = {
-  'gemini-3.5-flash-lite': 'none',
-  'gemini-3.1-flash-lite': 'level',
-  'gemini-2.5-flash-lite': 'none',
-};
+const SCAN_RACE_PLAN: Array<{
+  model: string;
+  thinking: 'level' | 'none';
+  delayMs: number;
+}> = [
+  { model: 'gemini-flash-lite-latest', thinking: 'none', delayMs: 0 },
+  { model: 'gemini-3.5-flash-lite', thinking: 'none', delayMs: 1000 },
+];
 
 const SCAN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const SCAN_ATTEMPT_TIMEOUT_MS = 12_000;
-const SCAN_TOTAL_DEADLINE_MS = 25_000;
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const SCAN_ATTEMPT_TIMEOUT_MS = 10_000;
+const SCAN_TOTAL_DEADLINE_MS = 12_000;
 
 function isTransientStatus(status: number): boolean {
   return status === -1 || SCAN_RETRYABLE_STATUSES.has(status);
+}
+
+/**
+ * Fire-and-forget warm-up so the first real scan does not pay the connection /
+ * model cold-start cost. Called when the scanner opens.
+ */
+export function warmUpScanModel(): void {
+  const apiKey = getGeminiApiKey();
+  if (!apiKey) return;
+  void fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${CHEAP_SCAN_MODEL}:generateContent?key=${apiKey}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: 'ok' }] }],
+        generationConfig: { maxOutputTokens: 1, temperature: 0 },
+      }),
+    }
+  ).catch(() => {});
 }
 
 /** Model used for Smart Dispatch / Smart Route (was gemini-3.6-flash). */
 export const CHEAP_AGENT_MODEL = 'gemini-3.5-flash-lite';
 
 const MODEL_PRICE_PER_MILLION: Record<string, { input: number; output: number }> = {
+  'gemini-flash-lite-latest': { input: 0.3, output: 2.5 },
   'gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
   'gemini-2.5-flash-lite': { input: 0.1, output: 0.4 },
   'gemini-2.5-flash': { input: 0.3, output: 2.5 },
 };
-
-export function getScanModelCandidates(): string[] {
-  // Primary first; the rest are only reached when it is unavailable.
-  return [CHEAP_SCAN_MODEL, ...SCAN_FALLBACK_MODELS];
-}
 
 function getGeminiApiKey(): string | null {
   // Only VITE_-prefixed variables are inlined by Vite. A plain GEMINI_API_KEY
@@ -211,8 +222,8 @@ export async function enhanceImageForOcr(
 ): Promise<string | null> {
   try {
     const { data, mimeType } = await preprocessImage(imageSource, {
-      maxDimension: 1600,
-      quality: 0.9,
+      maxDimension: 1280,
+      quality: 0.85,
       grayscale: true,
       contrast: 1.7,
     });
@@ -357,107 +368,115 @@ export async function scanBillWithGemini(
       };
     };
 
-    // Walk the model chain. Overload/rate-limit fails over to the next model
-    // immediately (no backoff wait); a bad request shape (400/404/415/422)
-    // retries once with the other thinking mode. A network timeout gets one
-    // quick retry, then the next model.
-    const models = getScanModelCandidates();
-    const startedAt = Date.now();
-    let response: Response | null = null;
-    let usedModel = '';
-    let lastError = '';
-    let lastStatus = 0;
-    let keyRejected = false;
+    // Hedged race: start the primary now, the backup after a short delay if the
+    // primary is still working. The first valid answer wins; the slow/losing
+    // request is aborted so it does not waste quota.
+    const raced = await new Promise<{
+      response: Response | null;
+      model: string;
+      lastError: string;
+      lastStatus: number;
+      keyRejected: boolean;
+      hadTransient: boolean;
+    }>((resolve) => {
+      let settled = false;
+      let lastError = '';
+      let lastStatus = 0;
+      let keyRejected = false;
+      let hadTransient = false;
+      let pending = 0;
+      let started = 0;
+      const controllers: AbortController[] = [];
+      const timers: ReturnType<typeof setTimeout>[] = [];
 
-    outer: for (const model of models) {
-      let thinking: 'level' | 'none' =
-        SCAN_THINKING_PREFERENCE[model] ?? 'level';
-      let triedAlternateThinking = false;
-      let networkRetried = false;
+      const finish = (
+        response: Response | null,
+        model = '',
+        winner?: AbortController
+      ) => {
+        if (settled) return;
+        settled = true;
+        timers.forEach((t) => clearTimeout(t));
+        controllers.forEach((c) => {
+          if (c !== winner) c.abort();
+        });
+        resolve({ response, model, lastError, lastStatus, keyRejected, hadTransient });
+      };
 
-      while (true) {
-        if (Date.now() - startedAt > SCAN_TOTAL_DEADLINE_MS) {
-          if (!lastError) lastError = 'AI request timed out';
-          lastStatus = lastStatus || -1;
-          break outer;
-        }
-
+      const launch = (attempt: (typeof SCAN_RACE_PLAN)[number]) => {
+        if (settled) return;
+        started++;
+        pending++;
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), SCAN_ATTEMPT_TIMEOUT_MS);
-        let res: Response | null = null;
-        try {
-          res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(buildRequestBody(thinking)),
-              signal: controller.signal,
+        controllers.push(controller);
+        const timeoutId = setTimeout(
+          () => controller.abort(),
+          SCAN_ATTEMPT_TIMEOUT_MS
+        );
+
+        (async () => {
+          try {
+            const res = await fetch(
+              `https://generativelanguage.googleapis.com/v1beta/models/${attempt.model}:generateContent?key=${apiKey}`,
+              {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(buildRequestBody(attempt.thinking)),
+                signal: controller.signal,
+              }
+            );
+
+            if (res.ok) {
+              finish(res, attempt.model, controller);
+              return;
             }
-          );
-        } catch (networkErr: any) {
-          lastError =
-            networkErr?.name === 'AbortError'
-              ? 'request timed out'
-              : networkErr?.message || 'network error';
-          lastStatus = -1;
-        } finally {
-          clearTimeout(timeoutId);
-        }
 
-        if (res?.ok) {
-          response = res;
-          usedModel = model;
-          break outer;
-        }
+            const errText = await res.text();
+            lastError = `${res.status} - ${errText}`;
+            lastStatus = res.status;
 
-        if (!res) {
-          // Network/timeout: one quick retry, then fall over to the next model.
-          if (!networkRetried) {
-            networkRetried = true;
-            await sleep(250);
-            continue;
+            if (
+              res.status === 401 ||
+              res.status === 403 ||
+              /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(errText)
+            ) {
+              keyRejected = true;
+              finish(null);
+              return;
+            }
+            if (isTransientStatus(res.status)) hadTransient = true;
+          } catch (networkErr: any) {
+            lastError =
+              networkErr?.name === 'AbortError'
+                ? 'request timed out'
+                : networkErr?.message || 'network error';
+            lastStatus = -1;
+            hadTransient = true;
+          } finally {
+            clearTimeout(timeoutId);
+            pending--;
+            if (!settled && started >= SCAN_RACE_PLAN.length && pending === 0) {
+              finish(null);
+            }
           }
-          break;
-        }
+        })();
+      };
 
-        const errText = await res.text();
-        lastError = `${res.status} - ${errText}`;
-        lastStatus = res.status;
+      SCAN_RACE_PLAN.forEach((attempt) => {
+        timers.push(setTimeout(() => launch(attempt), attempt.delayMs));
+      });
+      timers.push(setTimeout(() => finish(null), SCAN_TOTAL_DEADLINE_MS));
+    });
 
-        // Stop hammering the API if the key itself is rejected.
-        if (
-          res.status === 401 ||
-          res.status === 403 ||
-          /API_KEY_INVALID|API key not valid|PERMISSION_DENIED/i.test(errText)
-        ) {
-          keyRejected = true;
-          break outer;
-        }
-
-        // Unsupported request shape for this model: try the other thinking
-        // mode once, then move on.
-        if ([400, 404, 415, 422].includes(res.status)) {
-          if (!triedAlternateThinking) {
-            triedAlternateThinking = true;
-            thinking = thinking === 'level' ? 'none' : 'level';
-            continue;
-          }
-          break;
-        }
-
-        // Overload / rate limit: fail over to the next model immediately.
-        // Retrying the same overloaded model just doubles the wait.
-        break;
-      }
-    }
+    const response = raced.response;
+    const usedModel = raced.model;
 
     if (!response) {
       // Turn raw provider JSON into an actionable message for rotated/invalid keys.
-      if (keyRejected) {
+      if (raced.keyRejected) {
         throw new Error('AI key rejected — update VITE_GEMINI_API_KEY and redeploy');
       }
-      if (isTransientStatus(lastStatus)) {
+      if (raced.hadTransient || isTransientStatus(raced.lastStatus)) {
         return {
           consumerNumber: '',
           consumerName: '',
@@ -467,7 +486,9 @@ export async function scanBillWithGemini(
         };
       }
       const shortError =
-        lastError.length > 220 ? `${lastError.slice(0, 220)}…` : lastError;
+        raced.lastError.length > 220
+          ? `${raced.lastError.slice(0, 220)}…`
+          : raced.lastError;
       return {
         consumerNumber: '',
         consumerName: '',
