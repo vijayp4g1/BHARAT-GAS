@@ -5,6 +5,9 @@ export interface GeminiOcrResult {
   error?: string;
   /** True when the provider was temporarily unavailable (429/5xx/timeout). */
   retryable?: boolean;
+  /** True when the API says a requested model was retired (404), which means
+   *  this cached app bundle must be updated. */
+  staleClient?: boolean;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -74,7 +77,6 @@ const MODEL_PRICE_PER_MILLION: Record<string, { input: number; output: number }>
   'gemini-flash-lite-latest': { input: 0.3, output: 2.5 },
   'gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
   'gemini-3.5-flash-lite': { input: 0.3, output: 2.5 },
-  'gemini-2.5-flash-lite': { input: 0.1, output: 0.4 },
   'gemini-2.5-flash': { input: 0.3, output: 2.5 },
 };
 
@@ -378,12 +380,14 @@ export async function scanBillWithGemini(
       lastStatus: number;
       keyRejected: boolean;
       hadTransient: boolean;
+      modelRetired: boolean;
     }>((resolve) => {
       let settled = false;
       let lastError = '';
       let lastStatus = 0;
       let keyRejected = false;
       let hadTransient = false;
+      let modelRetired = false;
       let pending = 0;
       let started = 0;
       const controllers: AbortController[] = [];
@@ -400,7 +404,7 @@ export async function scanBillWithGemini(
         controllers.forEach((c) => {
           if (c !== winner) c.abort();
         });
-        resolve({ response, model, lastError, lastStatus, keyRejected, hadTransient });
+        resolve({ response, model, lastError, lastStatus, keyRejected, hadTransient, modelRetired });
       };
 
       const launch = (attempt: (typeof SCAN_RACE_PLAN)[number]) => {
@@ -434,6 +438,15 @@ export async function scanBillWithGemini(
             const errText = await res.text();
             lastError = `${res.status} - ${errText}`;
             lastStatus = res.status;
+
+            if (
+              res.status === 404 &&
+              /no longer available|not found for API version|update your code|retired/i.test(
+                errText
+              )
+            ) {
+              modelRetired = true;
+            }
 
             if (
               res.status === 401 ||
@@ -475,6 +488,16 @@ export async function scanBillWithGemini(
       // Turn raw provider JSON into an actionable message for rotated/invalid keys.
       if (raced.keyRejected) {
         throw new Error('AI key rejected — update VITE_GEMINI_API_KEY and redeploy');
+      }
+      if (raced.modelRetired) {
+        return {
+          consumerNumber: '',
+          consumerName: '',
+          found: false,
+          error: 'This app is using a retired AI model. Reload the app to update.',
+          staleClient: true,
+          retryable: true,
+        };
       }
       if (raced.hadTransient || isTransientStatus(raced.lastStatus)) {
         return {

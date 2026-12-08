@@ -59,7 +59,9 @@ function App() {
         toastOptions={{ duration: 3000 }} 
         containerStyle={{
           top: '50%',
-          transform: 'translateY(-50%)'
+          transform: 'translateY(-50%)',
+          // Keep update/error toasts above the full-screen scanner (z-[2000]).
+          zIndex: 2147483647
         }}
       />
       <Routes>

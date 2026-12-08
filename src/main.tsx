@@ -81,3 +81,10 @@ const updateSW = registerSW({
 })
 
 applyUpdate = updateSW
+
+// The scanner can detect that the cached bundle calls a retired AI model. The
+// explicit Reload button it shows dispatches this event so we activate the
+// waiting service worker and reload with the current bundle.
+window.addEventListener('bgcls-app-update-required', () => {
+  void applyUpdate?.(true)
+})

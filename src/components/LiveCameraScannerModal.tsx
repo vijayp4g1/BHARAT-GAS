@@ -1047,6 +1047,46 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     return canvas.toDataURL('image/jpeg', 0.8);
   };
 
+  // A cached bundle can outlive a Gemini model. When the API says the model was
+  // retired (404), the only fix is updating the app — show a one-tap Reload
+  // instead of the misleading "rescan the bill" message.
+  const showAppUpdateRequired = () => {
+    toast.error(
+      (t) => (
+        <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span>App update required — the AI model was retired.</span>
+          <button
+            type="button"
+            onClick={() => {
+              toast.dismiss(t.id);
+              window.dispatchEvent(new CustomEvent('bgcls-app-update-required'));
+            }}
+            style={{
+              background: '#f59e0b',
+              color: '#0f172a',
+              border: 0,
+              borderRadius: 8,
+              padding: '6px 10px',
+              fontWeight: 800,
+              cursor: 'pointer',
+            }}
+          >
+            Reload
+          </button>
+        </span>
+      ),
+      { id: 'scan-snap', duration: Infinity }
+    );
+    playWarningAlarm();
+    setActiveScanFailAlert({
+      type: 'NOT_DETECTED',
+      reason:
+        'This app is using a retired AI model. Tap Reload to update the app, then scan again.',
+    });
+    recordFailedScan('', 'App update required (AI model retired)');
+    setStatusText('App update required — reload to continue');
+  };
+
   /**
    * Runs one complete OCR → database-verification cycle for an image.
    *
@@ -1082,6 +1122,10 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       const first = await scanBillWithGemini(imageInput);
 
       if (first.error) {
+        if (first.staleClient) {
+          showAppUpdateRequired();
+          return;
+        }
         playWarningAlarm();
         const retryable = first.retryable === true;
         setActiveScanFailAlert({
@@ -1148,6 +1192,10 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       if (enhanced) {
         const retry = await scanBillWithGemini(enhanced, { thinkingLevel: 'low' });
         if (retry.error) {
+          if (retry.staleClient) {
+            showAppUpdateRequired();
+            return;
+          }
           playWarningAlarm();
           const retryable = retry.retryable === true;
           setActiveScanFailAlert({
