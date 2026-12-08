@@ -1036,7 +1036,9 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
 
-    return canvas.toDataURL('image/jpeg', 0.97);
+    // 0.9 keeps dot-matrix pin dots readable while cutting the upload size
+    // (0.97 made every scan heavier on mobile data and slower to send).
+    return canvas.toDataURL('image/jpeg', 0.9);
   };
 
   /**

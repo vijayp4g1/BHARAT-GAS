@@ -10,55 +10,46 @@ export interface GeminiOcrResult {
 /* -------------------------------------------------------------------------- */
 /*  Model & pricing configuration                                             */
 /*                                                                            */
-/*  OCR only needs vision + short JSON output, so there is no reason to pay   */
-/*  for a "full" Flash/Pro model. Cheapest current vision-capable models      */
-/*  (published per-1M-token prices, USD):                                     */
+/*  OCR only needs vision + a short JSON answer, so the low-latency Flash-Lite */
+/*  tier is the right choice. Published prices, USD per 1M tokens:            */
 /*                                                                            */
-/*    gemini-3.1-flash-lite ............ $0.25 input / $1.50 output (free tier)*/
 /*    gemini-3.5-flash-lite ............ $0.30 input / $2.50 output (free tier)*/
+/*    gemini-3.1-flash-lite ............ $0.25 input / $1.50 output (free tier)*/
+/*    gemini-2.5-flash-lite ............ $0.10 input / $0.40 output            */
 /*                                                                            */
-/*  Thinking is "minimal" for normal OCR; only the no-digits retry uses low.  */
-/*  Thinking tokens are billed at the (expensive) output rate.                */
-/*                                                                            */
-/*  Bill scanning starts on gemini-3.1-flash-lite. If that model is temporarily
- *  unavailable (HTTP 429/5xx/timeout), the same request falls back to the other
- *  cheap vision-capable Flash-Lite models. Normal scans never touch the
- *  fallbacks, so the cheapest price is preserved.                              */
+/*  Primary is the newer 3.5 Flash-Lite: stronger OCR, so the enhanced second  */
+/*  pass is needed less often (that re-read is what usually makes a scan feel  */
+/*  slow). 3.1 Flash-Lite is the fast, cheap fallback when 3.5 is unavailable. */
+/*  Thinking stays off/minimal — OCR does not need it and thinking tokens add  */
+/*  latency plus output cost.                                                 */
 /* -------------------------------------------------------------------------- */
 
-export const CHEAP_SCAN_MODEL = 'gemini-3.1-flash-lite';
+export const CHEAP_SCAN_MODEL = 'gemini-3.5-flash-lite';
 
 /**
- * Availability fallbacks for bill OCR. They are only used when the primary
- * model returns a transient error (overload / rate limit / timeout).
+ * Availability fallbacks for bill OCR, tried only when the model above returns
+ * a transient error (overload / rate limit / timeout).
  */
-const SCAN_FALLBACK_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'];
+const SCAN_FALLBACK_MODELS = ['gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'];
+
+/**
+ * Thinking preference per model. 3.5 Flash-Lite is fastest with thinking off;
+ * 3.1 Flash-Lite needs an explicit minimal level to avoid dynamic thinking.
+ */
+const SCAN_THINKING_PREFERENCE: Record<string, 'level' | 'none'> = {
+  'gemini-3.5-flash-lite': 'none',
+  'gemini-3.1-flash-lite': 'level',
+  'gemini-2.5-flash-lite': 'none',
+};
 
 const SCAN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
-const SCAN_ATTEMPT_TIMEOUT_MS = 15_000;
-const SCAN_TOTAL_DEADLINE_MS = 35_000;
-const SCAN_MAX_RETRIES_PER_MODEL = 2;
+const SCAN_ATTEMPT_TIMEOUT_MS = 12_000;
+const SCAN_TOTAL_DEADLINE_MS = 25_000;
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 function isTransientStatus(status: number): boolean {
   return status === -1 || SCAN_RETRYABLE_STATUSES.has(status);
-}
-
-/** Honor a short Retry-After header, capped so a scan never waits too long. */
-function retryAfterMs(res: Response): number {
-  const raw = res.headers.get('retry-after');
-  if (!raw) return 0;
-  const seconds = Number(raw);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(5000, seconds * 1000);
-  const at = Date.parse(raw);
-  if (Number.isFinite(at)) return Math.min(5000, Math.max(0, at - Date.now()));
-  return 0;
-}
-
-function backoffMs(attempt: number): number {
-  const base = Math.min(4000, 600 * 2 ** attempt);
-  return base + Math.floor(Math.random() * 250);
 }
 
 /** Model used for Smart Dispatch / Smart Route (was gemini-3.6-flash). */
@@ -366,9 +357,10 @@ export async function scanBillWithGemini(
       };
     };
 
-    // Walk the model chain. Each model gets a few retries on transient
-    // failures (429/5xx/timeout), then the next model is tried. A bad request
-    // shape (400/404/415/422) drops thinkingConfig and retries once.
+    // Walk the model chain. Overload/rate-limit fails over to the next model
+    // immediately (no backoff wait); a bad request shape (400/404/415/422)
+    // retries once with the other thinking mode. A network timeout gets one
+    // quick retry, then the next model.
     const models = getScanModelCandidates();
     const startedAt = Date.now();
     let response: Response | null = null;
@@ -378,8 +370,10 @@ export async function scanBillWithGemini(
     let keyRejected = false;
 
     outer: for (const model of models) {
-      let thinking: 'level' | 'none' = 'level';
-      let retries = 0;
+      let thinking: 'level' | 'none' =
+        SCAN_THINKING_PREFERENCE[model] ?? 'level';
+      let triedAlternateThinking = false;
+      let networkRetried = false;
 
       while (true) {
         if (Date.now() - startedAt > SCAN_TOTAL_DEADLINE_MS) {
@@ -418,13 +412,13 @@ export async function scanBillWithGemini(
         }
 
         if (!res) {
-          // Network failure / timeout: retry the same model with backoff.
-          if (retries < SCAN_MAX_RETRIES_PER_MODEL) {
-            await sleep(backoffMs(retries));
-            retries++;
+          // Network/timeout: one quick retry, then fall over to the next model.
+          if (!networkRetried) {
+            networkRetried = true;
+            await sleep(250);
             continue;
           }
-          break; // next model
+          break;
         }
 
         const errText = await res.text();
@@ -441,26 +435,20 @@ export async function scanBillWithGemini(
           break outer;
         }
 
-        // Unsupported request shape for this model: retry once without
-        // thinkingConfig, then move to the next model.
+        // Unsupported request shape for this model: try the other thinking
+        // mode once, then move on.
         if ([400, 404, 415, 422].includes(res.status)) {
-          if (thinking === 'level') {
-            thinking = 'none';
+          if (!triedAlternateThinking) {
+            triedAlternateThinking = true;
+            thinking = thinking === 'level' ? 'none' : 'level';
             continue;
           }
           break;
         }
 
-        // Overload / rate limit: retry the same model with backoff, honoring
-        // a short Retry-After, then fall back to the next model.
-        if (isTransientStatus(res.status) && retries < SCAN_MAX_RETRIES_PER_MODEL) {
-          const wait = Math.max(retryAfterMs(res), backoffMs(retries));
-          await sleep(wait);
-          retries++;
-          continue;
-        }
-
-        break; // next model
+        // Overload / rate limit: fail over to the next model immediately.
+        // Retrying the same overloaded model just doubles the wait.
+        break;
       }
     }
 
