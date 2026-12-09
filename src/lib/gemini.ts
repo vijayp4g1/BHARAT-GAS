@@ -314,7 +314,7 @@ const SCAN_PROMPT = `You are an OCR assistant for Indian Bharatgas (BPCL) LPG ca
 
 Extract:
 1. consumerNumber — digits printed next to "Cons No:", "Consumer No:" or "Cons. No.".
-   - Dot-matrix digits can be faint. Distinguish 8 vs 6 vs 0 (8 has two loops and a middle bar; 6 has one bottom loop; 0 is a plain oval), 7 vs 2 (7 has no bottom bar; 2 has a bottom bar) and 1 vs 3 (1 is a single vertical stroke; 3 has two curves).
+   - Dot-matrix digits can be faint. Distinguish 0 vs 5 vs 6 vs 8 (0 is a plain oval; 5 has a flat top bar and an open lower loop; 6 has a closed lower loop; 8 has two closed loops with a middle bar), 7 vs 2 (7 has no bottom bar; 2 has a bottom bar) and 1 vs 3 (1 is a single vertical stroke; 3 has two curves).
    - Read the digits one by one, then read them again to confirm.
    - Keep any leading zero. Never invent digits. If truly unreadable, return "".
 2. consumerName — the customer's name printed next to "Name:" or under "Details of Receiver:". Copy it exactly; return "" if unreadable. It is used only to verify a misread number.

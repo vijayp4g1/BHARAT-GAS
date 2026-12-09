@@ -75,7 +75,7 @@ export function isAddableConsumerNumber(raw: string | null | undefined): boolean
 }
 
 const AMBIGUOUS_DIGIT_GROUPS: string[][] = [
-  ['0', '6', '8'],
+  ['0', '5', '6', '8'],
   ['2', '7'],
 ];
 
