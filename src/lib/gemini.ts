@@ -95,6 +95,13 @@ export function warmUpScanModel(): void {
 /** Model used for Smart Dispatch / Smart Route (was gemini-3.6-flash). */
 export const CHEAP_AGENT_MODEL = 'gemini-3.5-flash-lite';
 
+/**
+ * Smart Dispatch / Smart Route is disabled — the agency is not using it.
+ * The functions below return immediately, so no paid AI call can be made even
+ * if an old screen or cached bundle still triggers them.
+ */
+export const SMART_AI_ENABLED = false;
+
 const MODEL_PRICE_PER_MILLION: Record<string, { input: number; output: number }> = {
   'gemini-flash-lite-latest': { input: 0.3, output: 2.5 },
   'gemini-3.1-flash-lite': { input: 0.25, output: 1.5 },
@@ -650,6 +657,10 @@ export async function optimizeDispatchWithGemini(
   agents: { id: string; name: string }[],
   consumers: { id: string; consumer_name: string; consumer_number: string; address: string; cylinder_type?: string; latitude?: number; longitude?: number }[]
 ): Promise<GeminiDispatchResult> {
+  if (!SMART_AI_ENABLED) {
+    return { assignments: [], overallSummary: '', error: 'Smart AI is disabled.' };
+  }
+
   const apiKey = getGeminiApiKey();
 
   if (!apiKey) {
@@ -745,6 +756,15 @@ export async function optimizeRouteWithGemini(
   agentPosition: { latitude: number; longitude: number } | null,
   stops: { id: string; consumer_id: string; consumer_name: string; address: string; cylinder_type?: string; landmark_notes?: string; latitude?: number; longitude?: number }[]
 ): Promise<GeminiRouteResult> {
+  if (!SMART_AI_ENABLED) {
+    return {
+      optimizedOrder: stops.map((s) => s.consumer_id),
+      stopAdvice: [],
+      aiOverview: '',
+      error: 'Smart AI is disabled.',
+    };
+  }
+
   const apiKey = getGeminiApiKey();
 
   if (!apiKey) {

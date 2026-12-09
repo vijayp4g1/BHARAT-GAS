@@ -5,7 +5,7 @@ import { Link } from 'react-router-dom';
 import toast from 'react-hot-toast';
 import { ManagerBottomNav } from '../components/ManagerBottomNav';
 import { SelectConsumersModal } from '../components/SelectConsumersModal';
-import { optimizeDispatchWithGemini, optimizeRouteWithGemini } from '../lib/gemini';
+import { optimizeDispatchWithGemini, optimizeRouteWithGemini, SMART_AI_ENABLED } from '../lib/gemini';
 import db, { type Consumer } from '../lib/db';
 import * as XLSX from 'xlsx';
 
@@ -220,8 +220,7 @@ export const ManagerDispatch = () => {
         
         toast.success(`Successfully assigned ${newConsumers.length} new consumers to ${selectedAgent.name}!`);
         
-        // Auto-trigger Gemini AI Smart Route Optimization to seamlessly position new consumers!
-        await autoOptimizeAgentRouteWithAi(selectedAgent, dispatchId);
+        // Smart AI route optimization is disabled.
 
         // Refresh route
         handleSelectAgent(selectedAgent);
@@ -358,8 +357,7 @@ export const ManagerDispatch = () => {
       toast.success(`Successfully assigned ${newSelectedIds.length} consumers to ${selectedAgent.name}!`);
       setIsManualModalOpen(false);
       
-      // Auto-trigger Gemini AI Smart Route Optimization to seamlessly position new consumers!
-      await autoOptimizeAgentRouteWithAi(selectedAgent, dispatchId);
+      // Smart AI route optimization is disabled.
 
       // Refresh route
       handleSelectAgent(selectedAgent);
@@ -536,6 +534,7 @@ export const ManagerDispatch = () => {
         {!selectedAgent ? (
           // AGENT SELECTION VIEW
           <div className="space-y-4">
+            {SMART_AI_ENABLED && (
             <div className="bg-gradient-to-r from-purple-900 via-indigo-900 to-slate-900 p-6 rounded-3xl text-white shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4 relative overflow-hidden">
               <div className="absolute top-0 right-0 w-64 h-64 bg-purple-500/20 rounded-full blur-3xl -mr-20 -mt-20 pointer-events-none"></div>
               <div className="flex items-center gap-4 relative z-10">
@@ -562,8 +561,9 @@ export const ManagerDispatch = () => {
                 Run Gemini AI Smart Dispatch
               </button>
             </div>
+            )}
 
-            {aiRationale && (
+            {SMART_AI_ENABLED && aiRationale && (
               <div className="bg-purple-50 p-4 rounded-2xl border border-purple-200 text-purple-900 text-xs font-medium flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <Sparkles size={16} className="text-purple-600 shrink-0" />

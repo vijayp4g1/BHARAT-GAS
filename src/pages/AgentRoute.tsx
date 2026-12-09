@@ -9,7 +9,7 @@ import db from '../lib/db';
 import { AgentBottomNav } from '../components/AgentBottomNav';
 import { Link, useNavigate } from 'react-router-dom';
 import toast from 'react-hot-toast';
-import { optimizeRouteWithGemini } from '../lib/gemini';
+import { optimizeRouteWithGemini, SMART_AI_ENABLED } from '../lib/gemini';
 
 // Map Resizer component to force recalculation of Leaflet bounds on render/view toggle
 const MapResizer = () => {
@@ -454,6 +454,7 @@ export const AgentRoute = () => {
 
             {/* Action Bar with Gemini AI Smart Route */}
             <div className="p-3 pb-0 z-10 relative bg-slate-50 flex flex-col sm:flex-row gap-2">
+              {SMART_AI_ENABLED && (
               <button 
                 onClick={handleGeminiAiRoute}
                 disabled={isAiRouting}
@@ -462,6 +463,7 @@ export const AgentRoute = () => {
                 {isAiRouting ? <Loader2 className="animate-spin" size={18} /> : <Sparkles size={18} className="text-purple-200 animate-pulse" />}
                 Gemini AI Smart Route
               </button>
+              )}
 
               {location && routeItems.filter(i => i.hasLocation && i.latitude && i.longitude).length > 0 && (
                 <button 
@@ -473,7 +475,7 @@ export const AgentRoute = () => {
               )}
             </div>
 
-            {aiOverview && (
+            {SMART_AI_ENABLED && aiOverview && (
               <div className="mx-3 mt-3 p-3 bg-purple-50 rounded-xl border border-purple-200 text-purple-900 text-xs flex justify-between items-center z-10 relative">
                 <div className="flex items-center gap-2">
                   <Sparkles size={14} className="text-purple-600 shrink-0" />
