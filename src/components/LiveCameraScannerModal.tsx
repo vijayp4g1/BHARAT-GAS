@@ -151,6 +151,16 @@ function playWarningAlarm() {
   }
 }
 
+/** Auto-correct a misread number when the printed name matches exactly. */
+const AUTO_ACCEPT_EXACT_NAME_VARIANT = true;
+
+function isExactNameMatch(a?: string, b?: string): boolean {
+  if (!a || !b) return false;
+  const norm = (s: string) =>
+    s.toUpperCase().replace(/[^A-Z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+  return norm(a) === norm(b);
+}
+
 export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
   isOpen,
   onClose,
@@ -691,9 +701,10 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
   const processMatchedConsumerNumber = async (
     rawNum: string,
     extractedName?: string,
-    options: { silent?: boolean } = {}
+    options: { silent?: boolean; allowVariantCorrection?: boolean } = {}
   ): Promise<'added' | 'duplicate' | 'failed'> => {
     const silent = options.silent === true;
+    const allowVariantCorrection = options.allowVariantCorrection !== false;
     const cleanNum = normalizeDigits(rawNum);
 
     if (!cleanNum || cleanNum.length < 1 || cleanNum.length > 12) {
@@ -743,22 +754,41 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     // STRICT DATABASE VERIFICATION GUARD:
     // If consumer is not verified in the database, show prominent alert directly on screen!
     if (!match.found) {
-      if (!silent) {
-        // Before declaring "not found", look for the printer defects we can
-        // reason about safely: faint dot-matrix 8/6/0 and 2/7 digits. Only a
-        // single candidate whose name matches the printed name is offered, and
-        // the operator must confirm it — the scanner never auto-adds it.
-        let suggestedMatch: ActiveScanFailAlert['suggested_match'];
-        if (isAddableConsumerNumber(cleanNum) && extractedName) {
-          const variants = await findConsumersByAmbiguousVariants(rawNum);
-          const named = variants.filter((candidate) =>
-            areNamesSimilar(extractedName, candidate.consumer_name)
-          );
-          if (named.length === 1) {
-            suggestedMatch = named[0];
+      // Before declaring "not found", look for believable printer defects
+      // (faint dot-matrix 8/6/0 and 2/7 digits). If exactly one look-alike
+      // exists and its name matches the printed name EXACTLY, correct the
+      // number automatically; otherwise offer it for confirmation.
+      let suggestedMatch: ActiveScanFailAlert['suggested_match'];
+      if (isAddableConsumerNumber(cleanNum) && extractedName) {
+        const variants = await findConsumersByAmbiguousVariants(rawNum);
+        const named = variants.filter((candidate) =>
+          areNamesSimilar(extractedName, candidate.consumer_name)
+        );
+        if (named.length === 1) {
+          const candidate = named[0];
+          if (
+            allowVariantCorrection &&
+            AUTO_ACCEPT_EXACT_NAME_VARIANT &&
+            isExactNameMatch(extractedName, candidate.consumer_name)
+          ) {
+            const outcome = await processMatchedConsumerNumber(
+              candidate.consumer_number,
+              candidate.consumer_name,
+              { silent, allowVariantCorrection: false }
+            );
+            if (outcome !== 'failed') {
+              toast.success(
+                `✨ Corrected #${cleanNum} → #${candidate.consumer_number} (printed name matched)`,
+                { id: 'scan-corrected', duration: 5000 }
+              );
+              return outcome;
+            }
           }
+          suggestedMatch = candidate;
         }
+      }
 
+      if (!silent) {
         playWarningAlarm();
         if (navigator.vibrate) navigator.vibrate([400, 150, 400]);
 
@@ -803,6 +833,27 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       );
 
       if (named.length >= 1) {
+        if (
+          allowVariantCorrection &&
+          AUTO_ACCEPT_EXACT_NAME_VARIANT &&
+          named.length === 1 &&
+          isExactNameMatch(extractedName, named[0].consumer_name)
+        ) {
+          const candidate = named[0];
+          const outcome = await processMatchedConsumerNumber(
+            candidate.consumer_number,
+            candidate.consumer_name,
+            { silent, allowVariantCorrection: false }
+          );
+          if (outcome !== 'failed') {
+            toast.success(
+              `✨ Corrected #${cleanNum} → #${candidate.consumer_number} (printed name matched)`,
+              { id: 'scan-corrected', duration: 5000 }
+            );
+            return outcome;
+          }
+        }
+
         if (!silent) {
           playWarningAlarm();
           if (navigator.vibrate) navigator.vibrate([400, 150, 400]);
@@ -1163,14 +1214,15 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
           { silent: true }
         );
         if (firstOutcome === 'added') {
-          // The add path already showed a success or name-mismatch toast.
-          setStatusText(`Matched #${first.consumerNumber}! Ready for next bill`);
+          // The add path already showed the verified number (which may have
+          // been auto-corrected), so don't echo the raw OCR number here.
+          setStatusText('Verified! Ready for next bill');
           return;
         }
         if (firstOutcome === 'duplicate') {
           setDuplicateCount((n) => n + 1);
-          toast(`#${first.consumerNumber} is already in the list`, { id: 'scan-snap', icon: '⚠️' });
-          setStatusText(`#${first.consumerNumber} already added — ready for next bill`);
+          toast('This bill is already in the list', { id: 'scan-snap', icon: '⚠️' });
+          setStatusText('Already added — ready for next bill');
           return;
         }
 
