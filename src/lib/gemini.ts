@@ -310,18 +310,13 @@ function writeCachedScan(key: string, result: GeminiOcrResult) {
 /*  Bill OCR                                                                  */
 /* -------------------------------------------------------------------------- */
 
-const SCAN_PROMPT = `You are an OCR assistant for Indian Bharatgas (BPCL) LPG cash memos. The image is a crop of the receiver line.
-
-Extract:
-1. consumerNumber — digits printed next to "Cons No:", "Consumer No:" or "Cons. No.".
-   - Dot-matrix digits can be faint. Distinguish 8 vs 6 vs 0 (8 has two loops and a middle bar; 6 has one bottom loop; 0 is a plain oval) and 7 vs 2 (7 has no bottom bar; 2 has a bottom bar).
-   - Keep any leading zero. Never invent digits. If truly unreadable, return "".
-2. consumerName — the name next to "Name:". Copy it exactly; return "" if unreadable.
-
-Ignore distributor code (169624), phone numbers, dates, cash memo numbers and amounts.
-
-Return ONLY valid JSON:
-{"consumerNumber":"<digits>","consumerName":"<name>"}`;
+const SCAN_PROMPT = `You are an OCR assistant for Indian Bharatgas (BPCL) LPG cash memos.
+Extract ONLY the consumer number printed next to "Cons No:", "Consumer No:" or "Cons. No.".
+- Dot-matrix digits can be faint. Distinguish 8 vs 6 vs 0 (8 has two loops and a middle bar; 6 has one bottom loop; 0 is a plain oval), 7 vs 2 (7 has no bottom bar; 2 has a bottom bar) and 1 vs 3 (1 is a single vertical stroke; 3 has two curves).
+- Read the digits one by one, then read them again to confirm.
+- Keep any leading zero. Never invent digits. If truly unreadable, return "".
+- Ignore the GST invoice number, GSTIN, distributor code (169624), phone numbers, dates, cash memo numbers and amounts.
+Return ONLY valid JSON: {"consumerNumber":"<digits>"}`;
 
 /**
  * Sends a receipt image to Google Gemini API to parse the consumer number and name.
@@ -356,7 +351,7 @@ export async function scanBillWithGemini(
 
   try {
     const compressed = await preprocessImage(imageSource);
-    const cacheKey = fingerprintImage(compressed.data);
+    const cacheKey = `${fingerprintImage(compressed.data)}:${options.mediaResolution ?? 'MEDIUM'}`;
     const cached = readCachedScan(cacheKey);
     if (cached) return cached;
 
@@ -374,15 +369,14 @@ export async function scanBillWithGemini(
           type: 'OBJECT',
           properties: {
             consumerNumber: { type: 'STRING' },
-            consumerName: { type: 'STRING' },
           },
-          required: ['consumerNumber', 'consumerName'],
+          required: ['consumerNumber'],
         },
         maxOutputTokens: 64,
         temperature: 0,
-        // LOW keeps the image at ~260 tokens instead of ~1,090, which is the
-        // single biggest cost saving. The enhanced re-read asks for HIGH.
-        mediaResolution: options.mediaResolution ?? 'MEDIA_RESOLUTION_LOW',
+        // MEDIUM is the accuracy sweet spot for dot-matrix digits (~540 image
+        // tokens). LOW misreads ambiguous digits; HIGH costs ~2x more.
+        mediaResolution: options.mediaResolution ?? 'MEDIA_RESOLUTION_MEDIUM',
       };
 
       if (thinking === 'level') {

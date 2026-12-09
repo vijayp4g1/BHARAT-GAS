@@ -1174,9 +1174,44 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
           return;
         }
 
-        // Not in the database: show exactly the number that was read. No
-        // look-alike substitutes (8/6/0 or one-digit) and no second guess from
-        // a re-read, so a different consumer is never added for this bill.
+        // Not found. Dot-matrix digits are the main source of misreads, so
+        // verify once at high resolution before telling the operator it is not
+        // in the data. This costs one extra call only for failing bills.
+        if (!isSlowConnection()) {
+          setStatusText('Verifying dot-matrix number...');
+          const verified = await scanBillWithGemini(imageInput, {
+            mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+          });
+          const verifiedNum = normalizeDigits(verified.consumerNumber || '');
+          if (
+            verified.found &&
+            verifiedNum &&
+            verifiedNum !== normalizeDigits(first.consumerNumber)
+          ) {
+            const verifiedOutcome = await processMatchedConsumerNumber(
+              verified.consumerNumber,
+              verified.consumerName,
+              { silent: true }
+            );
+            if (verifiedOutcome === 'added') {
+              setStatusText(
+                `Matched #${verified.consumerNumber} after verification! Ready for next bill`
+              );
+              return;
+            }
+            if (verifiedOutcome === 'duplicate') {
+              setDuplicateCount((n) => n + 1);
+              toast(`#${verified.consumerNumber} is already in the list`, {
+                id: 'scan-snap',
+                icon: '⚠️',
+              });
+              setStatusText(`#${verified.consumerNumber} already added — ready for next bill`);
+              return;
+            }
+          }
+        }
+
+        // Still not found: show exactly the number that was read.
         const finalOutcome = await processMatchedConsumerNumber(
           first.consumerNumber,
           first.consumerName
