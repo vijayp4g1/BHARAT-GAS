@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { 
   Clock, 
   Globe, 
@@ -132,6 +132,17 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
     return (report?.pending_bills?.length ?? 0) > 0;
   });
 
+  // The parent keys this component by date + delivery boy, so a boy switch
+  // unmounts the old instance. Async saves started for the old boy must not
+  // push their result into the new boy's screen.
+  const isMountedRef = useRef<boolean>(true);
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
   // Auto-expand if new pending bills arrive
   useEffect(() => {
     if (pendingBills.length > 0) {
@@ -204,20 +215,53 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
     );
   });
 
-  const handleCopySingle = (consNo: string) => {
-    navigator.clipboard.writeText(consNo);
+  const copyToClipboard = async (text: string): Promise<boolean> => {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      // Older Android WebViews have no async Clipboard API on insecure
+      // contexts. Use the legacy selection copy instead of failing silently.
+      try {
+        const textarea = document.createElement('textarea');
+        textarea.value = text;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.select();
+        try {
+          return document.execCommand('copy');
+        } finally {
+          document.body.removeChild(textarea);
+        }
+      } catch (_) {
+        return false;
+      }
+    }
+  };
+
+  const handleCopySingle = async (consNo: string) => {
+    const ok = await copyToClipboard(consNo);
+    if (!ok) {
+      toast.error('Could not copy. Press and hold the number to copy it.');
+      return;
+    }
     setCopiedKey(consNo);
     toast.success(`Copied Cons No: ${consNo}`);
     setTimeout(() => setCopiedKey(null), 2000);
   };
 
-  const handleCopyAllCsv = () => {
+  const handleCopyAllCsv = async () => {
     const numbers = activeBills.map((b) => b.consumer_number).join(',');
     if (!numbers) {
       toast.error('No consumer numbers to copy');
       return;
     }
-    navigator.clipboard.writeText(numbers);
+    const ok = await copyToClipboard(numbers);
+    if (!ok) {
+      toast.error('Could not copy. Press and hold to copy manually.');
+      return;
+    }
     toast.success(`Copied ${activeBills.length} ${activeTab.toLowerCase()} consumer numbers!`);
   };
 
@@ -234,6 +278,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
         bill.type,
         report?.agent_id
       );
+      if (!isMountedRef.current) return;
       if (onReportUpdated) {
         onReportUpdated(updated);
       }
@@ -257,6 +302,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
         bill.consumer_number,
         report?.agent_id
       );
+      if (!isMountedRef.current) return;
       if (onAddBillToScanned) {
         onAddBillToScanned(bill);
       }
@@ -298,6 +344,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
         report?.agent_id
       );
 
+      if (!isMountedRef.current) return;
       if (onReportUpdated) {
         onReportUpdated(updated);
       }
@@ -345,6 +392,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
         report?.agent_id
       );
 
+      if (!isMountedRef.current) return;
       if (onReportUpdated) {
         onReportUpdated(updated);
       }
@@ -407,6 +455,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
         report?.agent_id
       );
 
+      if (!isMountedRef.current) return;
       if (onReportUpdated) {
         onReportUpdated(updated);
       }

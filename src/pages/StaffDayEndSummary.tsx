@@ -165,6 +165,10 @@ export const StaffDayEndSummary: React.FC = () => {
       return;
     }
 
+    // The operator may have switched dates while the unlock was saving. Only
+    // clear the banner if that same date is still on screen.
+    if (reportDateRef.current !== reportDate) return;
+
     setIsDayLockedState(false);
     void logGodownAudit({
       action: 'DAY_UNLOCK',
@@ -199,14 +203,16 @@ export const StaffDayEndSummary: React.FC = () => {
         return false;
       }
 
-      setIsDayLockedState(false);
-      void logGodownAudit({
-        action: 'DAY_UNLOCK',
-        entity_type: 'day',
-        settlement_date: reportDate,
-        reason: reason.trim(),
-        source: 'day_end',
-      });
+      if (reportDateRef.current === reportDate) {
+        setIsDayLockedState(false);
+        void logGodownAudit({
+          action: 'DAY_UNLOCK',
+          entity_type: 'day',
+          settlement_date: reportDate,
+          reason: reason.trim(),
+          source: 'day_end',
+        });
+      }
       return true;
     },
     [reportDate, isStaffOrManager]
@@ -535,8 +541,37 @@ export const StaffDayEndSummary: React.FC = () => {
 
     if (!saved) {
       // Undo the optimistic UI so this device cannot show a status the
-      // database (and therefore other devices) never received.
-      persistBoyStatusSets(prevArchived, prevNoSupply, reportDate);
+      // database (and therefore other devices) never received. Roll back only
+      // THIS boy: restoring the whole captured set could undo a successful
+      // concurrent archive toggle for another boy.
+      if (reportDateRef.current === reportDate) {
+        setArchivedBoyNames((prev) => {
+          const next = new Set(prev);
+          if (prevArchived.has(norm)) next.add(norm);
+          else next.delete(norm);
+          try {
+            localStorage.setItem(
+              `bgcls_archived_boys_${reportDate}`,
+              JSON.stringify(Array.from(next))
+            );
+          } catch (_) {}
+          return next;
+        });
+        setNoSupplyBoyNames((prev) => {
+          const next = new Set(prev);
+          if (prevNoSupply.has(norm)) next.add(norm);
+          else next.delete(norm);
+          try {
+            localStorage.setItem(
+              `bgcls_no_supply_boys_${reportDate}`,
+              JSON.stringify(Array.from(next))
+            );
+          } catch (_) {}
+          return next;
+        });
+      } else {
+        persistBoyStatusSets(prevArchived, prevNoSupply, reportDate);
+      }
       toast.error(`Could not save archive status for ${boyName} to the database. Please retry.`, {
         id: `archive-${norm}`,
       });
@@ -625,7 +660,36 @@ export const StaffDayEndSummary: React.FC = () => {
     }
 
     if (!saved) {
-      persistBoyStatusSets(prevArchived, prevNoSupply, reportDate);
+      // Roll back only this boy so a concurrent successful toggle for another
+      // boy is not undone by this failed save.
+      if (reportDateRef.current === reportDate) {
+        setNoSupplyBoyNames((prev) => {
+          const next = new Set(prev);
+          if (prevNoSupply.has(norm)) next.add(norm);
+          else next.delete(norm);
+          try {
+            localStorage.setItem(
+              `bgcls_no_supply_boys_${reportDate}`,
+              JSON.stringify(Array.from(next))
+            );
+          } catch (_) {}
+          return next;
+        });
+        setArchivedBoyNames((prev) => {
+          const next = new Set(prev);
+          if (prevArchived.has(norm)) next.add(norm);
+          else next.delete(norm);
+          try {
+            localStorage.setItem(
+              `bgcls_archived_boys_${reportDate}`,
+              JSON.stringify(Array.from(next))
+            );
+          } catch (_) {}
+          return next;
+        });
+      } else {
+        persistBoyStatusSets(prevArchived, prevNoSupply, reportDate);
+      }
       toast.error(`Could not save No Supply status for ${boyName} to the database. Please retry.`, {
         id: `nosupply-${norm}`,
       });
@@ -755,6 +819,14 @@ export const StaffDayEndSummary: React.FC = () => {
   // The debounced merge autosave waits for it so it cannot re-add a bill from
   // the stale cloud copy while the delete is still saving.
   const explicitWritePromiseRef = useRef<Promise<unknown> | null>(null);
+  // Monotonic counter bumped whenever a delete/clear starts. A list read that
+  // began before the bump must not claim its (pre-write) snapshot, even if the
+  // write finished while the read was still filtering the rows.
+  const explicitWriteSeqRef = useRef(0);
+  // Set when a list load had to be abandoned because a delete/clear started
+  // while its cloud read was in flight. The write's finally block reloads the
+  // visible boy so the stale read cannot resurrect the deleted bill.
+  const reloadAfterExplicitRef = useRef(false);
   const activeBoyIdentityRef = useRef<string | null>(selectedBoy ? selectedBoy.name.trim().toUpperCase() : null);
   // Which (date, delivery boy) the in-memory entries actually belong to.
   // Every draft/cloud write must match this context; otherwise switching the
@@ -975,6 +1047,17 @@ export const StaffDayEndSummary: React.FC = () => {
   // while the camera scanner is open.
   const isLiveScannerOpenRef = useRef(isLiveScannerOpen);
   isLiveScannerOpenRef.current = isLiveScannerOpen;
+  // Which (date, delivery boy) the open scanner belongs to. A slow OCR result
+  // can arrive after the operator closes the camera and switches boy; that bill
+  // must never be added to the new boy's list.
+  const scannerOwnerRef = useRef<{ date: string; agent: string } | null>(null);
+  useEffect(() => {
+    if (!isLiveScannerOpen) return;
+    scannerOwnerRef.current = {
+      date: reportDateRef.current,
+      agent: selectedBoyRef.current?.name.trim().toUpperCase() || '',
+    };
+  }, [isLiveScannerOpen]);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
 
   // In-List Search & Filter
@@ -1158,13 +1241,46 @@ export const StaffDayEndSummary: React.FC = () => {
         });
         if (!result.success) {
           console.warn('Auto-save failed:', result.error);
+          if (/locked/i.test(result.error || '')) {
+            toast.error(
+              result.error ||
+                'This day is locked. Unlock it before adding bills.',
+              { id: 'locked-day-autosave' }
+            );
+          }
           return;
         }
+
+        // Do not clear the unsaved flag or the draft if newer bills arrived
+        // while this save was in flight; the main autosave effect owns those.
+        const ownerNow = entriesContextRef.current;
+        if (!ownerNow || ownerNow.date !== dateStr || ownerNow.agent !== normName) {
+          return;
+        }
+        const savedSignature = dayEndEntrySignature(updatedEntries);
+        if (dayEndEntrySignature(entriesRef.current) !== savedSignature) {
+          return;
+        }
+
+        lastSavedSignatureRef.current = {
+          date: dateStr,
+          agent: normName,
+          signature: savedSignature,
+        };
         setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
         setHasUnsavedChanges(false);
-        // The cloud now has this list; the draft is a redundant duplicate.
+        // The cloud now has this exact list; remove only a matching draft.
         try {
-          localStorage.removeItem(getWorkingDraftKey(dateStr, normName));
+          const rawDraft = localStorage.getItem(getWorkingDraftKey(dateStr, normName));
+          if (rawDraft) {
+            const parsed = JSON.parse(rawDraft);
+            if (
+              Array.isArray(parsed.entries) &&
+              dayEndEntrySignature(parsed.entries) === savedSignature
+            ) {
+              localStorage.removeItem(getWorkingDraftKey(dateStr, normName));
+            }
+          }
         } catch (_) {}
       } catch (err) {
         console.warn('Auto-save error:', err);
@@ -1173,7 +1289,7 @@ export const StaffDayEndSummary: React.FC = () => {
   }, [supervisorPhone]);
 
   // 3. Load Bills for Selected Delivery Boy (with resilient Local Working Draft protection)
-  const loadBillsForSelectedBoy = useCallback(async (boy: DeliveryBoy, dateStr: string) => {
+  const loadBillsForSelectedBoy = useCallback(async (boy: DeliveryBoy, dateStr: string, retry = 0) => {
     // An explicit replace (delete / clear) is writing right now. Wait for it
     // instead of returning an empty list: the old `return` left the newly
     // selected boy with no bills until a manual refresh.
@@ -1183,6 +1299,9 @@ export const StaffDayEndSummary: React.FC = () => {
         await pendingWrite;
       } catch (_) {}
     }
+    // Captured AFTER waiting: any delete/clear that starts from now on must
+    // invalidate the snapshot this load is about to read.
+    const writeSeqAtStart = explicitWriteSeqRef.current;
     try {
       const normName = boy.name.trim().toUpperCase();
       // Claim ownership of the list at the exact moment we hand it to React.
@@ -1231,6 +1350,20 @@ export const StaffDayEndSummary: React.FC = () => {
       // cross-date copy, so it is removed before it can be re-saved.
       cloudEntries = await filterEntriesCrossDateDuplicates(cloudEntries, dateStr, boy.name, boy.id);
       draftEntries = await filterEntriesCrossDateDuplicates(draftEntries, dateStr, boy.name, boy.id);
+
+      // A delete/clear may have started (or even finished) while these cloud
+      // reads were in flight. Abandon this stale snapshot; either the write's
+      // finally block reloads, or we reload immediately if it already finished.
+      if (explicitWriteSeqRef.current !== writeSeqAtStart) {
+        if (explicitWritePromiseRef.current) {
+          reloadAfterExplicitRef.current = true;
+          return;
+        }
+        if (retry < 2) {
+          return loadBillsForSelectedBoy(boy, dateStr, retry + 1);
+        }
+        return;
+      }
 
       // 2c. Never let a background reload drop bills that exist only in memory.
       // The scanner appends bills faster than the debounced cloud save, so a
@@ -1285,9 +1418,11 @@ export const StaffDayEndSummary: React.FC = () => {
         if (draftIsNewer) {
           claimEntries(mergeDayEndEntries(draftEntries, localUnsaved));
           setHasUnsavedChanges(true);
+          setLastSavedTime(null);
         } else if (localUnsaved.length > 0) {
           claimEntries(localUnsaved);
           setHasUnsavedChanges(true);
+          setLastSavedTime(null);
         } else {
           claimEntries([]);
           setLastSavedTime(null);
@@ -1304,12 +1439,14 @@ export const StaffDayEndSummary: React.FC = () => {
         if (allClaimedByOther && draftEntries.length > 3) {
           claimEntries([]);
           setHasUnsavedChanges(false);
+          setLastSavedTime(null);
           try {
             localStorage.removeItem(draftKey);
           } catch (_) {}
         } else {
           claimEntries(mergeDayEndEntries(draftEntries, localUnsaved));
           setHasUnsavedChanges(true);
+          setLastSavedTime(null);
         }
       } else {
         claimEntries(localUnsaved);
@@ -1686,6 +1823,12 @@ export const StaffDayEndSummary: React.FC = () => {
             ) {
               return;
             }
+            // The operator may have switched date/boy while this background
+            // save was in flight; its result belongs to the old selection.
+            if (reportDateRef.current !== currentDate) return;
+            if (selectedBoyRef.current?.name.trim().toUpperCase() !== normName) {
+              return;
+            }
             lastSavedSignatureRef.current = {
               date: currentDate,
               agent: normName,
@@ -1733,8 +1876,31 @@ export const StaffDayEndSummary: React.FC = () => {
   // often suspended by mobile browsers, so this is the reliable path).
   useEffect(() => {
     let lastVisibleRefresh = 0;
+
+    // If the app was backgrounded/offline while bills were still unsaved, a
+    // failed autosave had nothing to retry it. Re-arm the save on reconnect or
+    // foreground return so "Unsaved Changes" cannot stay stuck forever.
+    const retryUnsavedSave = () => {
+      if (!hasUnsavedChangesRef.current) return;
+      const boy = selectedBoyRef.current;
+      const currentEntries = entriesRef.current;
+      if (!boy || currentEntries.length === 0) return;
+      const norm = boy.name.trim().toUpperCase();
+      const owner = entriesContextRef.current;
+      if (
+        !owner ||
+        owner.date !== reportDateRef.current ||
+        owner.agent !== norm
+      ) {
+        return;
+      }
+      triggerAutoSave(currentEntries, boy, reportDateRef.current);
+    };
+
     const handleVisible = () => {
       if (document.visibilityState !== 'visible') return;
+
+      retryUnsavedSave();
 
       // Pending/online counts change often on other phones. Refresh just that
       // small map on every foreground return; a suspended socket may have
@@ -1756,7 +1922,9 @@ export const StaffDayEndSummary: React.FC = () => {
     };
 
     const handleOnline = () => {
-      // Reconnected after a network drop: catch up on missed BPCL changes.
+      // Reconnected after a network drop: catch up on missed BPCL changes and
+      // retry any bill list that never reached the database.
+      retryUnsavedSave();
       void refreshBpclCounts();
     };
 
@@ -1766,7 +1934,7 @@ export const StaffDayEndSummary: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisible);
       window.removeEventListener('online', handleOnline);
     };
-  }, [loadRosterData, loadBillsForSelectedBoy, refreshBpclCounts]);
+  }, [loadRosterData, loadBillsForSelectedBoy, refreshBpclCounts, triggerAutoSave]);
 
   // Synchronous write-ahead to localStorage on ANY change to entries
   useEffect(() => {
@@ -1873,6 +2041,13 @@ export const StaffDayEndSummary: React.FC = () => {
         });
         if (!result.success) {
           console.warn('Auto-save failed:', result.error);
+          if (/locked/i.test(result.error || '')) {
+            toast.error(
+              result.error ||
+                'This day is locked. Unlock it before adding bills.',
+              { id: 'locked-day-autosave' }
+            );
+          }
           return;
         }
 
@@ -1885,6 +2060,14 @@ export const StaffDayEndSummary: React.FC = () => {
         // Only mark the list saved — and only drop the draft — when no newer
         // bill arrived while this save was in flight. Otherwise the next
         // `entries` change keeps the draft and schedules another save.
+        const ownerAfterSave = entriesContextRef.current;
+        if (
+          !ownerAfterSave ||
+          ownerAfterSave.date !== reportDate ||
+          ownerAfterSave.agent !== normName
+        ) {
+          return;
+        }
         const latest = entriesRef.current;
         if (dayEndEntrySignature(snapshot) !== dayEndEntrySignature(latest)) {
           return;
@@ -2091,22 +2274,10 @@ export const StaffDayEndSummary: React.FC = () => {
         if (reportDateRef.current !== reportDate) return;
         setRosterSummaries((prev) => {
           if (summary) return { ...prev, [norm]: summary };
-          const existing = prev[norm];
-          return {
-            ...prev,
-            [norm]: {
-              ...(existing || { report_date: reportDate, agent_name: agentName }),
-              total_deliveries: 0,
-              domestic_14kg: 0,
-              composite_10kg: 0,
-              commercial_19kg: 0,
-              empties_collected: 0,
-              cash_count: 0,
-              upi_count: 0,
-              due_count: 0,
-              entries: [],
-            } as DayEndReportSummary,
-          };
+          // A transient read failure must not invent a "0 bills" summary and
+          // hide the boy's bills. The local save/delete handlers already set the
+          // zero count when the list was really cleared.
+          return prev;
         });
       });
     };
@@ -2338,6 +2509,9 @@ export const StaffDayEndSummary: React.FC = () => {
 
     activeDateRef.current = newDate;
     setReportDate(newDate);
+    // Do not show the previous date's lock banner while the new date's lock
+    // state is being fetched.
+    setIsDayLockedState(false);
 
     // Load the new date's downside flags immediately. Otherwise the previous
     // date's sets stay in state for a render and the reconciliation effect can
@@ -2370,6 +2544,7 @@ export const StaffDayEndSummary: React.FC = () => {
       return;
     }
 
+    let alive = true;
     const timer = setTimeout(async () => {
       setIsSearching(true);
       try {
@@ -2395,23 +2570,27 @@ export const StaffDayEndSummary: React.FC = () => {
           }
         }
 
+        if (!alive) return;
         const valid = Array.from(combinedMap.values());
         setSuggestions(valid.slice(0, 15));
         setShowSuggestions(valid.length > 0);
       } catch (err) {
         console.error('Search error:', err);
       } finally {
-        setIsSearching(false);
+        if (alive) setIsSearching(false);
       }
     }, 40);
 
-    return () => clearTimeout(timer);
+    return () => {
+      alive = false;
+      clearTimeout(timer);
+    };
   }, [singleInput]);
 
   // 9. Select Consumer from Suggestion
   const handleSelectSuggestion = (consumer: Consumer) => {
     const consumerKey = numberKey(consumer.consumer_number);
-    if (entries.some((e) => numberKey(e.consumer_number) === consumerKey)) {
+    if (entriesRef.current.some((e) => numberKey(e.consumer_number) === consumerKey)) {
       toast.error(`Consumer #${consumer.consumer_number} is already added`);
       setShowSuggestions(false);
       return;
@@ -2457,7 +2636,15 @@ export const StaffDayEndSummary: React.FC = () => {
     if (!cleanInput) return;
     const cleanKey = numberKey(cleanInput);
 
-    if (entries.some((e) => numberKey(e.consumer_number) === cleanKey)) {
+    // The DB lookup below can take a moment; never append this entry to a
+    // different delivery boy/date if the operator switches meanwhile.
+    const targetNorm = selectedBoyRef.current?.name.trim().toUpperCase() || '';
+    const targetDate = reportDateRef.current;
+    const targetMatches = () =>
+      (selectedBoyRef.current?.name.trim().toUpperCase() || '') === targetNorm &&
+      reportDateRef.current === targetDate;
+
+    if (entriesRef.current.some((e) => numberKey(e.consumer_number) === cleanKey)) {
       toast.error('Consumer number already added');
       return;
     }
@@ -2473,8 +2660,16 @@ export const StaffDayEndSummary: React.FC = () => {
     }
 
     const match = await matchConsumerWithDatabase(cleanInput);
+    if (!targetMatches()) return;
+
+    // The scanner may have added this number while the lookup was running.
+    if (entriesRef.current.some((e) => numberKey(e.consumer_number) === cleanKey)) {
+      toast.error('Consumer number already added');
+      return;
+    }
+
     if (match.found) {
-      if (entries.some((e) => numberKey(e.consumer_number) === numberKey(match.consumer_number))) {
+      if (entriesRef.current.some((e) => numberKey(e.consumer_number) === numberKey(match.consumer_number))) {
         toast.error(`Consumer #${match.consumer_number} is already added`);
         return;
       }
@@ -2555,6 +2750,14 @@ export const StaffDayEndSummary: React.FC = () => {
       return;
     }
 
+    // The verification query can take a moment; bind the result to the list it
+    // was started for so a boy/date switch cannot absorb these numbers.
+    const targetNorm = selectedBoyRef.current?.name.trim().toUpperCase() || '';
+    const targetDate = reportDateRef.current;
+    const targetMatches = () =>
+      (selectedBoyRef.current?.name.trim().toUpperCase() || '') === targetNorm &&
+      reportDateRef.current === targetDate;
+
     setIsProcessing(true);
     try {
       const parsedNumbers = rawInput
@@ -2576,7 +2779,7 @@ export const StaffDayEndSummary: React.FC = () => {
       // De-duplicate on the normalized key too, so "0117231569" and
       // "117231569" (or a dot-matrix OCR variant) cannot both be added.
       const seenKeys = new Set<string>();
-      const uniqueNewNumbers = parsedNumbers.filter((num) => {
+      let uniqueNewNumbers = parsedNumbers.filter((num) => {
         const key = numberKey(num);
         if (!key || existingKeys.has(key) || seenKeys.has(key)) return false;
         seenKeys.add(key);
@@ -2593,6 +2796,27 @@ export const StaffDayEndSummary: React.FC = () => {
         .where('consumer_number')
         .anyOfIgnoreCase(uniqueNewNumbers)
         .toArray();
+
+      if (!targetMatches()) {
+        toast('Delivery boy/date changed — the pasted numbers were not added.', {
+          icon: 'ℹ️',
+        });
+        return;
+      }
+
+      // A scan may have added one of these numbers while the query was running.
+      const keysNow = new Set(
+        entriesRef.current
+          .map((e) => numberKey(e.consumer_number))
+          .filter(Boolean)
+      );
+      uniqueNewNumbers = uniqueNewNumbers.filter(
+        (num) => !keysNow.has(numberKey(num))
+      );
+      if (uniqueNewNumbers.length === 0) {
+        toast.error('All entered consumer numbers are already in the list');
+        return;
+      }
 
       const resolvedMap = new Map<string, ItemEntry>();
       localMatches.forEach((match) => {
@@ -2674,6 +2898,20 @@ export const StaffDayEndSummary: React.FC = () => {
     duplicate_of_agent?: string;
     duplicate_claimed_date?: string;
   }) => {
+    const owner = scannerOwnerRef.current;
+    const currentAgent = selectedBoyRef.current?.name.trim().toUpperCase() || '';
+    if (
+      !owner ||
+      owner.date !== reportDateRef.current ||
+      owner.agent !== currentAgent
+    ) {
+      toast.error(
+        'Bill ignored: the delivery boy/date changed while the scan was processing.',
+        { id: 'scan-owner-changed' }
+      );
+      return;
+    }
+
     const otherClaimant = scannedItem.duplicate_of_agent
       ? { agentName: scannedItem.duplicate_of_agent, date: scannedItem.duplicate_claimed_date }
       : crossAgentClaimedMap[numberKey(scannedItem.consumer_number)];
@@ -2725,45 +2963,80 @@ export const StaffDayEndSummary: React.FC = () => {
   };
 
   // 13. Item Actions (Interactive Toggles Directly on Cards)
-  const handleToggleCylinder = (index: number) => {
+  // Resolve the entry by its normalized consumer number at update time, not by
+  // the render-time index: a background list refresh between render and tap
+  // could otherwise change which bill the toggle edits.
+  const handleToggleCylinder = (consumerNumber: string) => {
+    const key = numberKey(consumerNumber);
     setEntries((prev) => {
+      const idx = prev.findIndex((e) => numberKey(e.consumer_number) === key);
+      if (idx === -1) return prev;
       const updated = [...prev];
-      const cur = updated[index].cylinder_type;
+      const cur = updated[idx].cylinder_type;
       const types: ('14.2KG_STD' | '10KG_LITE' | '19KG_COMM')[] = ['14.2KG_STD', '10KG_LITE', '19KG_COMM'];
       const nextIdx = (types.indexOf(cur) + 1) % types.length;
-      updated[index] = { ...updated[index], cylinder_type: types[nextIdx] };
+      updated[idx] = { ...updated[idx], cylinder_type: types[nextIdx] };
       return updated;
     });
     setHasUnsavedChanges(true);
   };
 
-  const handleTogglePayment = (index: number) => {
+  const handleTogglePayment = (consumerNumber: string) => {
+    const key = numberKey(consumerNumber);
     setEntries((prev) => {
+      const idx = prev.findIndex((e) => numberKey(e.consumer_number) === key);
+      if (idx === -1) return prev;
       const updated = [...prev];
-      const cur = updated[index].payment_mode;
+      const cur = updated[idx].payment_mode;
       const modes: ('CASH' | 'UPI' | 'DUE')[] = ['CASH', 'UPI', 'DUE'];
       const nextIdx = (modes.indexOf(cur) + 1) % modes.length;
-      updated[index] = { ...updated[index], payment_mode: modes[nextIdx] };
+      updated[idx] = { ...updated[idx], payment_mode: modes[nextIdx] };
       return updated;
     });
     setHasUnsavedChanges(true);
   };
 
-  const handleToggleEmpty = (index: number) => {
+  const handleToggleEmpty = (consumerNumber: string) => {
+    const key = numberKey(consumerNumber);
     setEntries((prev) => {
+      const idx = prev.findIndex((e) => numberKey(e.consumer_number) === key);
+      if (idx === -1) return prev;
       const updated = [...prev];
-      updated[index] = { ...updated[index], empty_collected: !updated[index].empty_collected };
+      updated[idx] = { ...updated[idx], empty_collected: !updated[idx].empty_collected };
       return updated;
     });
     setHasUnsavedChanges(true);
   };
 
   const handleRemoveEntry = async (consumerNumber: string) => {
+    if (!selectedBoy) return;
+
+    // Bind this action to the list the operator clicked. The inline unlock
+    // prompt and any earlier write can take seconds; switching boy/date in the
+    // meantime must never write this boy's list into another report.
+    const targetBoy = selectedBoy;
+    const targetDate = reportDate;
+    const targetNorm = targetBoy ? targetBoy.name.trim().toUpperCase() : '';
+    const targetMatches = () =>
+      reportDateRef.current === targetDate &&
+      (selectedBoyRef.current?.name.trim().toUpperCase() || '') === targetNorm;
+
     // A locked past date must be unlocked before the delete can reach the
     // database. Do it inline so the trash icon works without hunting for the
     // banner.
     const canEdit = await ensureDayUnlockedForEdit('delete this bill');
     if (!canEdit) return;
+    if (!targetMatches()) return;
+
+    // Serialize explicit replace writes. Two deletes racing with `replace`
+    // could otherwise re-add each other's bill on the server.
+    const pendingExplicit = explicitWritePromiseRef.current;
+    if (pendingExplicit) {
+      try {
+        await pendingExplicit;
+      } catch (_) {}
+      if (!targetMatches()) return;
+    }
 
     const removeKey = numberKey(consumerNumber);
     const current = entriesRef.current;
@@ -2813,6 +3086,10 @@ export const StaffDayEndSummary: React.FC = () => {
       sender_session_id: sessionClientIdRef.current,
       mode: 'replace' as const,
     };
+
+    // Mark the data as changing before the write starts so any in-flight list
+    // read discards its pre-delete snapshot.
+    explicitWriteSeqRef.current += 1;
 
     const deletePromise = (async () => {
       const result = await saveDayEndReportToDatabase(payload);
@@ -2942,6 +3219,11 @@ export const StaffDayEndSummary: React.FC = () => {
     } finally {
       if (explicitWritePromiseRef.current === deletePromise) {
         explicitWritePromiseRef.current = null;
+        if (reloadAfterExplicitRef.current) {
+          reloadAfterExplicitRef.current = false;
+          const boy = selectedBoyRef.current;
+          if (boy) void loadBillsForSelectedBoy(boy, reportDateRef.current);
+        }
       }
     }
   };
@@ -2967,8 +3249,11 @@ export const StaffDayEndSummary: React.FC = () => {
 
     const trimmed = input.trim();
     const parsed = trimmed === '' ? null : Number(trimmed);
-    if (parsed !== null && (!Number.isFinite(parsed) || parsed < 0)) {
-      toast.error('Enter a valid number of bills (0 or more).');
+    if (
+      parsed !== null &&
+      (!Number.isInteger(parsed) || parsed < 0)
+    ) {
+      toast.error('Enter a valid whole number of bills (0 or more).');
       return;
     }
 
@@ -3014,10 +3299,34 @@ export const StaffDayEndSummary: React.FC = () => {
   // Clear every bill for the active delivery boy (replace-mode, verified).
   const handleClearAllEntries = async () => {
     if (!selectedBoy || entriesRef.current.length === 0) return;
-    if (!window.confirm(`Clear all bills for ${selectedBoy.name}?`)) return;
+
+    const targetBoy = selectedBoy;
+    const targetDate = reportDate;
+    const targetNorm = targetBoy.name.trim().toUpperCase();
+    const targetMatches = () =>
+      reportDateRef.current === targetDate &&
+      (selectedBoyRef.current?.name.trim().toUpperCase() || '') === targetNorm;
+
+    if (!window.confirm(`Clear all bills for ${targetBoy.name}?`)) return;
+
+    // A locked past day must be unlocked before a replace write.
+    if (!(await ensureDayUnlockedForEdit('clear all bills'))) return;
+    if (!targetMatches()) return;
+
+    // Serialize with any delete already saving, then re-check the selection.
+    const pendingExplicit = explicitWritePromiseRef.current;
+    if (pendingExplicit) {
+      try {
+        await pendingExplicit;
+      } catch (_) {}
+      if (!targetMatches()) return;
+    }
+
+    // The list may have changed while waiting for the unlock/write.
+    if (entriesRef.current.length === 0) return;
 
     const previousEntries = entriesRef.current;
-    const normName = selectedBoy.name.trim().toUpperCase();
+    const normName = targetNorm;
 
     // Restoring the cleared list must not inject it into a different boy/date
     // if the operator switches while the clear is saving.
@@ -3035,6 +3344,7 @@ export const StaffDayEndSummary: React.FC = () => {
     setEntries([]);
     setHasUnsavedChanges(false);
 
+    explicitWriteSeqRef.current += 1;
     const clearPromise = saveDayEndReportToDatabase({
       report_date: reportDate,
       agent_id: selectedBoy.id,
@@ -3107,6 +3417,11 @@ export const StaffDayEndSummary: React.FC = () => {
     } finally {
       if (explicitWritePromiseRef.current === clearPromise) {
         explicitWritePromiseRef.current = null;
+        if (reloadAfterExplicitRef.current) {
+          reloadAfterExplicitRef.current = false;
+          const boy = selectedBoyRef.current;
+          if (boy) void loadBillsForSelectedBoy(boy, reportDateRef.current);
+        }
       }
     }
   };
@@ -4387,6 +4702,7 @@ export const StaffDayEndSummary: React.FC = () => {
 
           {/* BPCL AI Verification: Pending & Online Bills Viewer */}
           <BpclBillsView
+            key={`${reportDate}_${selectedBoy.id || selectedBoy.name}`}
             report={activeBpclReport}
             agentName={selectedBoy.name}
             reportDate={reportDate}
@@ -4403,9 +4719,15 @@ export const StaffDayEndSummary: React.FC = () => {
             onConvertBillToOnline={handleConvertBillToOnline}
             onConvertAllOnlineConflicts={handleConvertAllOnlineConflicts}
             onReportUpdated={(newRep) => {
-              setActiveBpclReport(newRep);
               const norm = (newRep.agent_name || '').trim().toUpperCase();
               setBpclReportsMap((prev) => ({ ...prev, [norm]: newRep }));
+              // An async operation from the previous boy may finish after a
+              // switch; never attach that report to the newly selected boy.
+              if (
+                selectedBoyRef.current?.name.trim().toUpperCase() === norm
+              ) {
+                setActiveBpclReport(newRep);
+              }
             }}
           />
 
@@ -4720,7 +5042,7 @@ export const StaffDayEndSummary: React.FC = () => {
                               {/* Cylinder Type Toggle */}
                               <button
                                 type="button"
-                                onClick={() => handleToggleCylinder(originalIndex)}
+                                onClick={() => handleToggleCylinder(item.consumer_number)}
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border transition-all ${
                                   item.cylinder_type === '10KG_LITE'
                                     ? 'bg-purple-100 text-purple-700 border-purple-300'
@@ -4736,7 +5058,7 @@ export const StaffDayEndSummary: React.FC = () => {
                               {/* Payment Mode Toggle */}
                               <button
                                 type="button"
-                                onClick={() => handleTogglePayment(originalIndex)}
+                                onClick={() => handleTogglePayment(item.consumer_number)}
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border transition-all ${
                                   item.payment_mode === 'CASH'
                                     ? 'bg-emerald-100 text-emerald-700 border-emerald-300'
@@ -4752,7 +5074,7 @@ export const StaffDayEndSummary: React.FC = () => {
                               {/* Empty Cylinder Toggle */}
                               <button
                                 type="button"
-                                onClick={() => handleToggleEmpty(originalIndex)}
+                                onClick={() => handleToggleEmpty(item.consumer_number)}
                                 className={`text-[10px] font-bold px-2 py-0.5 rounded-lg border transition-all ${
                                   item.empty_collected
                                     ? 'bg-teal-100 text-teal-800 border-teal-300'
