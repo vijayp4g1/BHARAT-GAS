@@ -39,7 +39,9 @@ const SCAN_RACE_PLAN: Array<{
   delayMs: number;
 }> = [
   { model: 'gemini-flash-lite-latest', thinking: 'none', delayMs: 0 },
-  { model: 'gemini-3.5-flash-lite', thinking: 'none', delayMs: 1000 },
+  // 2s delay: most scans answer under 2s, so the paid backup request is only
+  // started during a genuine slow spell. This keeps cost near one call/scan.
+  { model: 'gemini-3.5-flash-lite', thinking: 'none', delayMs: 2000 },
 ];
 
 const SCAN_RETRYABLE_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
@@ -308,34 +310,18 @@ function writeCachedScan(key: string, result: GeminiOcrResult) {
 /*  Bill OCR                                                                  */
 /* -------------------------------------------------------------------------- */
 
-const SCAN_PROMPT = `You are a high-accuracy OCR assistant for Indian Bharatgas (BPCL) LPG delivery receipts and cash memos.
-The picture is a tight crop of the receiver line and may contain only the "Cons No" / "Name" fields.
-Carefully examine the receipt image:
-1. "consumerNumber": The consumer number printed next to or under "Cons No:", "Consumer No:", or "Cons. No."
-   CRITICAL DOT-MATRIX PRINT INSTRUCTIONS:
-   - Dot-matrix printers often print digits with faint or separated pin dots.
-   - Pay extreme attention to distinguishing '8' vs '6' vs '0':
-     * An '8' has BOTH upper and lower closed circular loops with a middle cross-bar.
-     * A '6' has an open upper-right stem and only ONE bottom loop.
-     * A '0' is a single hollow oval with NO middle cross-bar.
-     * If the digit has a middle horizontal cross-bar or two stacked loops, it is strictly an '8' (eight), NOT a '6' or '0'.
-   - Pay extreme attention to distinguishing '7' vs '2':
-     * A '7' has a top horizontal bar and a diagonal down-left stem. It has NO bottom horizontal bar.
-     * A '2' has a curved top, a diagonal down-left and a straight horizontal bottom bar.
-     * If a bottom horizontal stroke is present, it is '2' (two), NOT '7' (seven).
-     * If the bottom stroke is faint or broken, look for the curved top of a '2'; do not default to '7'.
-   - Read the exact printed digits one by one, then read the number a second time and confirm the same digits. Never merge digits from the label, date, amount or a neighbouring field.
-   - If the consumer number is printed with a leading zero, keep that zero in the output.
-   - Never invent digits. If the number is genuinely unreadable, return an empty string.
-2. "consumerName": The customer's full name printed next to "Name:" under "Details of Receiver:" or directly under "Cons No:".
-   - Copy the spelling exactly as printed. If unreadable, return an empty string.
-3. Strictly ignore:
-   - Distributor code (e.g. 169624)
-   - Telephone/mobile numbers (e.g. 1800..., 7718..., or 10 digits starting with 6-9)
-   - Date, time, cash memo/voucher numbers, or amounts.
+const SCAN_PROMPT = `You are an OCR assistant for Indian Bharatgas (BPCL) LPG cash memos. The image is a crop of the receiver line.
 
-Return ONLY a valid JSON object matching this schema:
-{"consumerNumber": "<exact_digits>", "consumerName": "<exact_customer_name>"}`;
+Extract:
+1. consumerNumber — digits printed next to "Cons No:", "Consumer No:" or "Cons. No.".
+   - Dot-matrix digits can be faint. Distinguish 8 vs 6 vs 0 (8 has two loops and a middle bar; 6 has one bottom loop; 0 is a plain oval) and 7 vs 2 (7 has no bottom bar; 2 has a bottom bar).
+   - Keep any leading zero. Never invent digits. If truly unreadable, return "".
+2. consumerName — the name next to "Name:". Copy it exactly; return "" if unreadable.
+
+Ignore distributor code (169624), phone numbers, dates, cash memo numbers and amounts.
+
+Return ONLY valid JSON:
+{"consumerNumber":"<digits>","consumerName":"<name>"}`;
 
 /**
  * Sends a receipt image to Google Gemini API to parse the consumer number and name.
@@ -344,7 +330,18 @@ Return ONLY a valid JSON object matching this schema:
  */
 export async function scanBillWithGemini(
   imageSource: File | Blob | string,
-  options: { thinkingLevel?: 'minimal' | 'low' } = {}
+  options: {
+    thinkingLevel?: 'minimal' | 'low';
+    /**
+     * Gemini image-token budget. LOW (~260 tokens) is much cheaper and still
+     * reads the receiver line; HIGH (~1,090) is used only for the enhanced
+     * re-read of a faint bill.
+     */
+    mediaResolution?:
+      | 'MEDIA_RESOLUTION_LOW'
+      | 'MEDIA_RESOLUTION_MEDIUM'
+      | 'MEDIA_RESOLUTION_HIGH';
+  } = {}
 ): Promise<GeminiOcrResult> {
   const apiKey = getGeminiApiKey();
 
@@ -383,6 +380,9 @@ export async function scanBillWithGemini(
         },
         maxOutputTokens: 64,
         temperature: 0,
+        // LOW keeps the image at ~260 tokens instead of ~1,090, which is the
+        // single biggest cost saving. The enhanced re-read asks for HIGH.
+        mediaResolution: options.mediaResolution ?? 'MEDIA_RESOLUTION_LOW',
       };
 
       if (thinking === 'level') {

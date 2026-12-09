@@ -1206,7 +1206,11 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       toast.loading('Re-reading faint print...', { id: 'scan-snap' });
       const enhanced = await enhanceImageForOcr(imageInput);
       if (enhanced) {
-        const retry = await scanBillWithGemini(enhanced, { thinkingLevel: 'low' });
+        const retry = await scanBillWithGemini(enhanced, {
+          thinkingLevel: 'low',
+          // Only the rare no-number re-read pays for the full-resolution image.
+          mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+        });
         if (retry.error) {
           if (retry.staleClient) {
             showAppUpdateRequired();
