@@ -54,6 +54,8 @@ interface ScannedSessionItem {
     mobile?: string;
     duplicate_of_agent?: string;
     duplicate_claimed_date?: string;
+    /** Printed name from the receipt, kept only to explain a name mismatch. */
+    receipt_name?: string;
   };
 }
 
@@ -288,20 +290,70 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     payload?: ScannedSessionItem['payload']
   ) => {
     const key = numberKey(consumerNumber);
+    setScannedSessionList((prev) => {
+      const existing = prev.find(
+        (item) => numberKey(item.consumer_number) === key
+      );
+      if (existing) {
+        // A successful re-read of the same bill can clear an earlier false
+        // name-mismatch warning. Never re-flag an item the operator already
+        // verified manually.
+        if (nameMismatch || !existing.name_mismatch) return prev;
+        return prev.map((item) =>
+          numberKey(item.consumer_number) === key
+            ? {
+                ...item,
+                name_mismatch: false,
+                payload: { ...item.payload, ...payload },
+              }
+            : item
+        );
+      }
+      return [
+        {
+          consumer_number: consumerNumber,
+          consumer_name: consumerName,
+          timestamp: Date.now(),
+          name_mismatch: nameMismatch,
+          payload,
+        },
+        ...prev,
+      ];
+    });
+  };
+
+  /** Clear an amber name-mismatch flag for one already-added bill. */
+  const clearSessionNameMismatch = (consumerNumber: string) => {
+    const key = numberKey(consumerNumber);
     setScannedSessionList((prev) =>
-      prev.some((item) => numberKey(item.consumer_number) === key)
-        ? prev
-        : [
-            {
-              consumer_number: consumerNumber,
-              consumer_name: consumerName,
-              timestamp: Date.now(),
-              name_mismatch: nameMismatch,
-              payload,
-            },
-            ...prev,
-          ]
+      prev.map((item) =>
+        numberKey(item.consumer_number) === key && item.name_mismatch
+          ? { ...item, name_mismatch: false }
+          : item
+      )
     );
+    setNameMismatchNotice((prev) =>
+      prev && numberKey(prev.consumer_number) === key ? null : prev
+    );
+  };
+
+  /** Operator confirmed a flagged row after checking the physical bill. */
+  const handleVerifyMismatch = (
+    consumerNumber: string,
+    receiptName?: string,
+    dbName?: string
+  ) => {
+    const ok = window.confirm(
+      `Mark this bill verified?\n\nCons No: #${consumerNumber}\n` +
+        `Database name: ${dbName || '—'}\n` +
+        `Printed name: ${receiptName || 'unreadable'}\n\n` +
+        `The Cons No is already added to the delivery list. ` +
+        `Tap OK to confirm the number is correct and clear the warning.`
+    );
+    if (!ok) return;
+
+    clearSessionNameMismatch(consumerNumber);
+    toast.success(`✅ Verified #${consumerNumber}`, { id: 'scan-verified' });
   };
 
   // Reset per-session counters + cooldowns every time the scanner is opened.
@@ -902,6 +954,7 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       if (lastSeen && now - lastSeen < 5000) {
         // Same bill snapped again moments later: treat it as an already-handled
         // duplicate (not a lost bill) so the session counters stay honest.
+        if (!nameMismatch) clearSessionNameMismatch(resolvedNum);
         return 'duplicate';
       }
       recentSeenCooldownRef.current.set(numberKey(resolvedNum), now);
@@ -913,6 +966,8 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
 
     if (scannedSetRef.current.has(resolvedKey) || scannedSetRef.current.has(rawKey)) {
       if (!silent) {
+        // A clean re-read can clear an earlier false mismatch warning.
+        if (!nameMismatch) clearSessionNameMismatch(resolvedNum);
         setAlreadyAddedNotice(`Consumer #${resolvedNum} is already in delivery list!`);
         setTimeout(() => setAlreadyAddedNotice(null), 2500);
         setStatusText(`#${resolvedNum} already added — ready for next bill`);
@@ -979,6 +1034,7 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
       mobile: finalMobile,
       duplicate_of_agent: otherClaimant ? otherClaimant.agentName : undefined,
       duplicate_claimed_date: otherClaimant ? otherClaimant.date : undefined,
+      receipt_name: extractedName as string,
     });
 
     // Persistent Write-Ahead Audit Log (Survives app switching, browser refresh & RAM clearing)
@@ -1925,14 +1981,24 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
             {scannedSessionList.map((item, idx) => (
               <div
                 key={`${item.consumer_number}-${idx}`}
+                onClick={
+                  item.name_mismatch
+                    ? () =>
+                        handleVerifyMismatch(
+                          item.consumer_number,
+                          item.payload?.receipt_name,
+                          item.consumer_name
+                        )
+                    : undefined
+                }
                 className={`border rounded-xl px-2.5 py-1.5 text-xs flex items-center gap-2 shrink-0 ${
                   item.name_mismatch
-                    ? 'bg-amber-900/40 border-amber-500/40'
+                    ? 'bg-amber-900/40 border-amber-500/40 cursor-pointer hover:bg-amber-900/55'
                     : 'bg-slate-800/90 border-white/10'
                 }`}
                 title={
                   item.name_mismatch
-                    ? 'Number verified, but the printed name differs from the database name'
+                    ? 'Number verified, but the printed name differs — tap to confirm this bill'
                     : undefined
                 }
               >
@@ -1944,9 +2010,21 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
                 <span className="font-mono font-bold text-amber-300 shrink-0">#{item.consumer_number}</span>
                 <span className="text-[11px] text-slate-300 truncate">{item.consumer_name}</span>
                 {item.name_mismatch && (
-                  <span className="ml-auto text-[9px] font-black uppercase tracking-wide text-amber-300 shrink-0">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleVerifyMismatch(
+                        item.consumer_number,
+                        item.payload?.receipt_name,
+                        item.consumer_name
+                      );
+                    }}
+                    className="ml-auto text-[9px] font-black uppercase tracking-wide text-amber-300 hover:text-amber-100 shrink-0 underline decoration-dotted underline-offset-2 active:scale-95"
+                    title="Confirm this Cons No after checking the printed bill"
+                  >
                     Verify
-                  </span>
+                  </button>
                 )}
               </div>
             ))}
