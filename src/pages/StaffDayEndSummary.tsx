@@ -342,6 +342,10 @@ export const StaffDayEndSummary: React.FC = () => {
   // backing report (e.g. copied from another date by the old date-change bug).
   const bpclMapDateRef = useRef<string | null>(null);
 
+  // Throttle forced BPCL count refreshes (foreground/reconnect) so the roster
+  // stays current without re-downloading the small view on every tap.
+  const lastBpclRefreshAtRef = useRef(0);
+
   // Sync archivedBoyNames and noSupplyBoyNames when reportDate changes or bpclReportsMap is fetched
   useEffect(() => {
     try {
@@ -528,7 +532,7 @@ export const StaffDayEndSummary: React.FC = () => {
 
     // 3. Reconcile with the database (also after a failed write).
     try {
-      const updated = await fetchAllBpclReportsForDate(reportDate);
+      const updated = await fetchAllBpclReportsForDate(reportDate, { force: true });
       // The user may have switched dates while the save was in flight. Never
       // put this date's map on screen for another date.
       if (reportDateRef.current === reportDate) {
@@ -608,7 +612,7 @@ export const StaffDayEndSummary: React.FC = () => {
 
     // 3. Reconcile with the database (also after a failed write).
     try {
-      const updated = await fetchAllBpclReportsForDate(reportDate);
+      const updated = await fetchAllBpclReportsForDate(reportDate, { force: true });
       if (reportDateRef.current === reportDate) {
         setBpclReportsMap(updated);
         if (selectedBoyRef.current?.name.trim().toUpperCase() === norm) {
@@ -1023,14 +1027,14 @@ export const StaffDayEndSummary: React.FC = () => {
   }, [isStaffOrManager]);
 
   // 2. Fetch Roster Summaries, BPCL AI Reports & Past 7 Days Bills for active date
-  const loadRosterData = useCallback(async (dateStr: string, isSilent: boolean = false) => {
+  const loadRosterData = useCallback(async (dateStr: string, isSilent: boolean = false, forceBpcl = false) => {
     if (!isSilent) {
       setIsLoadingRoster(true);
     }
     try {
       const [summaries, bpclMap, past7DaysMap, loads] = await Promise.all([
         fetchAllDayEndReportsForDate(dateStr),
-        fetchAllBpclReportsForDate(dateStr),
+        fetchAllBpclReportsForDate(dateStr, { force: forceBpcl }),
         fetchPast7DaysBills(dateStr),
         fetchSettlementLoadsForDate(dateStr),
       ]);
@@ -1053,6 +1057,27 @@ export const StaffDayEndSummary: React.FC = () => {
       if (!isSilent) {
         setIsLoadingRoster(false);
       }
+    }
+  }, []);
+
+  /**
+   * Refresh only the BPCL status map (pending/online counts, archive flags).
+   * A realtime broadcast can be missed while a mobile browser suspends the
+   * socket, so this runs on every foreground return and on reconnect.
+   */
+  const refreshBpclCounts = useCallback(async () => {
+    const now = Date.now();
+    if (now - lastBpclRefreshAtRef.current < 30_000) return;
+    lastBpclRefreshAtRef.current = now;
+    const dateStr = reportDateRef.current;
+    try {
+      const map = await fetchAllBpclReportsForDate(dateStr, { force: true });
+      if (reportDateRef.current !== dateStr) return;
+      setBpclReportsMap(map);
+      const selectedNorm = selectedBoyRef.current?.name.trim().toUpperCase();
+      if (selectedNorm) setActiveBpclReport(map[selectedNorm] || null);
+    } catch (err) {
+      console.warn('Failed to refresh BPCL counts:', err);
     }
   }, []);
 
@@ -1587,6 +1612,11 @@ export const StaffDayEndSummary: React.FC = () => {
     const handleVisible = () => {
       if (document.visibilityState !== 'visible') return;
 
+      // Pending/online counts change often on other phones. Refresh just that
+      // small map on every foreground return; a suspended socket may have
+      // missed the broadcast.
+      void refreshBpclCounts();
+
       // Switching briefly to another app and back must not refresh/re-render
       // the scan screen. Catch up only after a longer background period.
       if (Date.now() - lastVisibleRefresh < 5 * 60 * 1000) return;
@@ -1601,9 +1631,18 @@ export const StaffDayEndSummary: React.FC = () => {
       }
     };
 
+    const handleOnline = () => {
+      // Reconnected after a network drop: catch up on missed BPCL changes.
+      void refreshBpclCounts();
+    };
+
     document.addEventListener('visibilitychange', handleVisible);
-    return () => document.removeEventListener('visibilitychange', handleVisible);
-  }, [loadRosterData, loadBillsForSelectedBoy]);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisible);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [loadRosterData, loadBillsForSelectedBoy, refreshBpclCounts]);
 
   // Synchronous write-ahead to localStorage on ANY change to entries
   useEffect(() => {
@@ -1778,7 +1817,6 @@ export const StaffDayEndSummary: React.FC = () => {
   useEffect(() => {
     const mySessionId = sessionClientIdRef.current;
     let syncDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-    let bpclDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
     const channel = supabase.channel('bgcls_cash_memo_live_sync');
     channel
@@ -1890,7 +1928,7 @@ export const StaffDayEndSummary: React.FC = () => {
               loadBillsForSelectedBoy(selectedBoyRef.current, reportDate);
             }
           }
-        }, 1500);
+        }, 300);
       })
       .subscribe();
 
@@ -1898,27 +1936,21 @@ export const StaffDayEndSummary: React.FC = () => {
     const bpclChannel = supabase.channel('bgcls_bpcl_channel');
     bpclChannel
       .on('broadcast', { event: 'bpcl_report_updated' }, (payload) => {
-        if (payload?.payload?.dateStr === reportDate) {
-          if (bpclDebounceTimer) {
-            clearTimeout(bpclDebounceTimer);
-          }
-          bpclDebounceTimer = setTimeout(() => {
-            // The broadcast already carries the full parsed BPCL report.
-            // Update only that boy instead of re-downloading every settlement
-            // note for the date.
-            const report = payload?.payload?.reportData as BpclReportData | undefined;
-            if (!report) return;
-            const norm = (report.agent_name || payload?.payload?.agentName || '')
-              .trim()
-              .toUpperCase();
-            if (!norm) return;
+        if (payload?.payload?.dateStr !== reportDate) return;
+        // Apply every broadcast immediately. A single shared debounce timer
+        // used to drop the first boy's update when two reports arrived close
+        // together, leaving stale pending/online counts on the roster.
+        const report = payload?.payload?.reportData as BpclReportData | undefined;
+        if (!report) return;
+        const norm = (report.agent_name || payload?.payload?.agentName || '')
+          .trim()
+          .toUpperCase();
+        if (!norm) return;
 
-            setLocalBpclReport(reportDate, norm, report);
-            setBpclReportsMap((prev) => ({ ...prev, [norm]: report }));
-            if (selectedBoyRef.current?.name.trim().toUpperCase() === norm) {
-              setActiveBpclReport(report);
-            }
-          }, 1500);
+        setLocalBpclReport(reportDate, norm, report);
+        setBpclReportsMap((prev) => ({ ...prev, [norm]: report }));
+        if (selectedBoyRef.current?.name.trim().toUpperCase() === norm) {
+          setActiveBpclReport(report);
         }
       })
       .subscribe();
@@ -1973,7 +2005,6 @@ export const StaffDayEndSummary: React.FC = () => {
 
     return () => {
       if (syncDebounceTimer) clearTimeout(syncDebounceTimer);
-      if (bpclDebounceTimer) clearTimeout(bpclDebounceTimer);
       supabase.removeChannel(channel);
       supabase.removeChannel(bpclChannel);
       window.removeEventListener('bgcls-day-end-updated', handleLocalUpdate);
@@ -3288,7 +3319,7 @@ export const StaffDayEndSummary: React.FC = () => {
                     onClick={async (e) => {
                       e.stopPropagation();
                       await toggleBillsCheckedDone(reportDate, boy.name, boy.id, true);
-                      const updated = await fetchAllBpclReportsForDate(reportDate);
+                      const updated = await fetchAllBpclReportsForDate(reportDate, { force: true });
                       setBpclReportsMap(updated);
                       if (selectedBoyRef.current?.name.trim().toUpperCase() === normName) {
                         setActiveBpclReport(updated[normName] || null);
@@ -3306,7 +3337,7 @@ export const StaffDayEndSummary: React.FC = () => {
                     onClick={async (e) => {
                       e.stopPropagation();
                       await toggleBillsCheckedDone(reportDate, boy.name, boy.id, false);
-                      const updated = await fetchAllBpclReportsForDate(reportDate);
+                      const updated = await fetchAllBpclReportsForDate(reportDate, { force: true });
                       setBpclReportsMap(updated);
                       if (selectedBoyRef.current?.name.trim().toUpperCase() === normName) {
                         setActiveBpclReport(updated[normName] || null);

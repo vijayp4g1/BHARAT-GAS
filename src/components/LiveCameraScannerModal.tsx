@@ -778,7 +778,7 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
             );
             if (outcome !== 'failed') {
               toast.success(
-                `✅ Cons No corrected to #${candidate.consumer_number}`,
+                `✅ Corrected to #${candidate.consumer_number} — ${candidate.consumer_name}`,
                 { id: 'scan-corrected', duration: 5000 }
               );
               return outcome;
@@ -847,7 +847,7 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
           );
           if (outcome !== 'failed') {
             toast.success(
-              `✅ Cons No corrected to #${candidate.consumer_number}`,
+              `✅ Corrected to #${candidate.consumer_number} — ${candidate.consumer_name}`,
               { id: 'scan-corrected', duration: 5000 }
             );
             return outcome;
@@ -963,7 +963,7 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     setIsSuccessFlash(true);
     setTimeout(() => setIsSuccessFlash(false), 400);
 
-    setLastScanned(resolvedNum);
+    setLastScanned(`${resolvedNum} - ${finalName}`);
     pushSessionAdded(resolvedNum, finalName, nameMismatch, {
       consumer_id: match.consumer_id,
       address: finalAddress,
@@ -1008,11 +1008,11 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     if (nameMismatch) {
       setStatusText(`Added #${resolvedNum} — printed name differs, verify bill`);
       toast(
-        `⚠ Added Cons No ${resolvedNum} — printed name differs. Verify this bill.`,
+        `⚠ Added #${resolvedNum} (${finalName}) — printed name differs. Verify this bill.`,
         { id: 'scan-snap', icon: '⚠️', duration: 6500 }
       );
     } else {
-      toast.success(`✅ Added Cons No #${resolvedNum}`, { id: 'scan-snap' });
+      toast.success(`✅ Added #${resolvedNum} — ${finalName}`, { id: 'scan-snap' });
     }
 
     return 'added';
