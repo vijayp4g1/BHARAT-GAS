@@ -837,22 +837,25 @@ export const ExportPendingBillsModal: React.FC<ExportPendingBillsModalProps> = (
             </div>
           )}
 
-          {/* Official Signatures Section for Office / Xerox Submission - Compact */}
-          <div className="mt-4 pt-2 border-t border-black grid grid-cols-3 gap-3 text-center text-[10px] print:text-[7.5pt] signature-section print:mt-2 print:pt-1.5">
+          {/* Official Signatures Section for Office / Xerox Submission */}
+          <div className="mt-4 pt-2 border-t border-black grid grid-cols-3 gap-3 text-center text-[10px] print:text-[7.5pt] signature-section break-inside-avoid print:mt-2 print:pt-1.5">
             <div>
-              <p className="font-bold text-slate-800 mb-3 print:mb-1.5">Prepared By (Staff):</p>
+              <p className="font-bold text-slate-800 mb-1">Prepared By (Staff):</p>
+              <div className="h-16 print:h-[14mm]" aria-hidden="true" />
               <div className="border-t border-dotted border-black pt-1">
                 <span className="font-mono text-[9px] print:text-[6.5pt] text-slate-600">Signature & Date</span>
               </div>
             </div>
             <div>
-              <p className="font-bold text-slate-800 mb-3 print:mb-1.5">Verified By (Manager):</p>
+              <p className="font-bold text-slate-800 mb-1">Verified By (Manager):</p>
+              <div className="h-16 print:h-[14mm]" aria-hidden="true" />
               <div className="border-t border-dotted border-black pt-1">
                 <span className="font-mono text-[9px] print:text-[6.5pt] text-slate-600">Signature & Seal</span>
               </div>
             </div>
             <div>
-              <p className="font-bold text-slate-800 mb-3 print:mb-1.5">Submitted To (BPCL Office):</p>
+              <p className="font-bold text-slate-800 mb-1">Submitted To (BPCL Office):</p>
+              <div className="h-16 print:h-[14mm]" aria-hidden="true" />
               <div className="border-t border-dotted border-black pt-1">
                 <span className="font-mono text-[9px] print:text-[6.5pt] text-slate-600">Officer Signature & Stamp</span>
               </div>
@@ -860,7 +863,7 @@ export const ExportPendingBillsModal: React.FC<ExportPendingBillsModalProps> = (
           </div>
 
           {/* Bottom Generation Timestamp - Compact 1-liner */}
-          <div className="mt-3 text-[9px] text-slate-500 flex items-center justify-between border-t border-slate-200 pt-1 font-mono print:text-[7pt] print:mt-2">
+          <div className="mt-3 text-[9px] text-slate-500 flex items-center justify-between border-t border-slate-200 pt-1 font-mono print:text-[7pt] print:mt-2 break-inside-avoid">
             <span>Siddhartha Bharat Gas</span>
             <span>Printed / Generated: {new Date().toLocaleString()}</span>
           </div>

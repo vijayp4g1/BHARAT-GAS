@@ -4,6 +4,7 @@ import { registerSW } from 'virtual:pwa-register'
 import toast from 'react-hot-toast'
 import './index.css'
 import App from './App.tsx'
+import { clearAppCacheAndReload } from './lib/appCache'
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
@@ -15,10 +16,34 @@ createRoot(document.getElementById('root')!).render(
 // change: switching to another app and back must never discard the operator's
 // selected delivery boy or scanned bills.
 const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000
-let applyUpdate: ((reloadPage?: boolean) => Promise<void>) | null = null
 let updatePromptShown = false
 
-const updateSW = registerSW({
+/**
+ * Reliable "update now" action.
+ *
+ * Calling only the workbox updateSW(true) can silently do nothing on some
+ * phones: the waiting worker may already be gone, or it never took control, so
+ * the page just stays on the old bundle. Clearing the downloaded app shell and
+ * navigating with a cache-busting key guarantees the fresh build is fetched.
+ *
+ * It deliberately preserves localStorage / sessionStorage / IndexedDB, so login,
+ * saved bills, drafts and offline records survive.
+ */
+function reloadForAppUpdate(): void {
+  updatePromptShown = false
+  toast.dismiss('sw-update-ready')
+  toast.loading('Updating app…', { id: 'sw-update-reload' })
+  void clearAppCacheAndReload().catch((err) => {
+    toast.error(
+      err instanceof Error
+        ? err.message
+        : 'Could not reload the app. Check your connection and try again.',
+      { id: 'sw-update-reload' }
+    )
+  })
+}
+
+registerSW({
   immediate: true,
   onRegisteredSW(_swUrl, registration) {
     if (!registration) return
@@ -56,11 +81,7 @@ const updateSW = registerSW({
           </button>
           <button
             type="button"
-            onClick={() => {
-              toast.dismiss(t.id)
-              updatePromptShown = false
-              void applyUpdate?.(true)
-            }}
+            onClick={reloadForAppUpdate}
             style={{
               background: '#f59e0b',
               color: '#0f172a',
@@ -80,11 +101,7 @@ const updateSW = registerSW({
   },
 })
 
-applyUpdate = updateSW
-
 // The scanner can detect that the cached bundle calls a retired AI model. The
-// explicit Reload button it shows dispatches this event so we activate the
-// waiting service worker and reload with the current bundle.
-window.addEventListener('bgcls-app-update-required', () => {
-  void applyUpdate?.(true)
-})
+// explicit Reload button it shows dispatches this event so we replace the old
+// app shell and reload with the current bundle.
+window.addEventListener('bgcls-app-update-required', reloadForAppUpdate)
