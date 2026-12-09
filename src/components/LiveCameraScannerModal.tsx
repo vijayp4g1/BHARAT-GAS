@@ -215,6 +215,11 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
   // API calls, wrong counts and single-bill double reads).
   const isProcessingRef = useRef<boolean>(false);
   const prevOpenRef = useRef<boolean>(false);
+  // Synchronous view of `isOpen` for async continuations. Closing the camera
+  // must discard an OCR result that is still in flight, not add it to whatever
+  // delivery boy is selected next.
+  const isOpenRef = useRef<boolean>(isOpen);
+  isOpenRef.current = isOpen;
 
   // The live MediaStream lives in a ref, not state: cleanup must always stop the
   // tracks that are actually running, even when the component unmounts or React
@@ -703,6 +708,10 @@ export const LiveCameraScannerModal: React.FC<LiveCameraScannerModalProps> = ({
     extractedName?: string,
     options: { silent?: boolean; allowVariantCorrection?: boolean } = {}
   ): Promise<'added' | 'duplicate' | 'failed'> => {
+    // The camera was closed while the OCR/add flow was running. Drop the late
+    // result so it cannot be added to a different boy's list and cannot show a
+    // false "Added" toast after the operator moved on.
+    if (!isOpenRef.current) return 'failed';
     const silent = options.silent === true;
     const allowVariantCorrection = options.allowVariantCorrection !== false;
     const cleanNum = normalizeDigits(rawNum);
