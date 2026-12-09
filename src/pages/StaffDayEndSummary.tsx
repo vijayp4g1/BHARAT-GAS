@@ -275,6 +275,11 @@ export const StaffDayEndSummary: React.FC = () => {
   const [isPendingClearOpen, setIsPendingClearOpen] = useState<boolean>(false);
   const [activeBpclReport, setActiveBpclReport] = useState<BpclReportData | null>(null);
   const [isBpclModalOpen, setIsBpclModalOpen] = useState<boolean>(false);
+  // The boy whose BPCL report modal is open. This is deliberately separate from
+  // `selectedBoy`: opening "AI Check" from the roster used to repoint
+  // selectedBoy without loading that boy's bills, so the scan view could show
+  // the previous boy's list under the new name.
+  const [bpclModalBoy, setBpclModalBoy] = useState<DeliveryBoy | null>(null);
   const [isExportOnlineModalOpen, setIsExportOnlineModalOpen] = useState<boolean>(false);
   const [isExportPendingModalOpen, setIsExportPendingModalOpen] = useState<boolean>(false);
 
@@ -476,10 +481,22 @@ export const StaffDayEndSummary: React.FC = () => {
   // 1-Click Toggle for Delivery Boy Archive
   const handleToggleArchive = async (boyName: string, boyId?: string, forceStatus?: boolean) => {
     const norm = boyName.trim().toUpperCase();
+
+    // Ignore a second tap while the first archive write is still in flight.
+    // Without this, two rapid taps could write archive=false after archive=true
+    // and leave this device showing the opposite of the database.
+    if (pendingStatusRef.current.has(norm)) return;
+
     const prevArchived = new Set(archivedBoyNames);
     const prevNoSupply = new Set(noSupplyBoyNames);
     const isCurrentlyArchived = prevArchived.has(norm);
     const nextStatus = forceStatus !== undefined ? forceStatus : !isCurrentlyArchived;
+
+    // Mark the pending write BEFORE the optimistic update so the cloud
+    // reconciliation effect cannot revert the new status mid-save. No-supply
+    // already did this; archive did not, which is why an archived boy could
+    // briefly jump back into the active roster.
+    pendingStatusRef.current.add(norm);
 
     // 1. Instant local reactive update
     setArchivedBoyNames((prev) => {
@@ -551,7 +568,13 @@ export const StaffDayEndSummary: React.FC = () => {
   // 1-Click Toggle for Delivery Boy "No Supply Today"
   const handleToggleNoSupply = async (boyName: string, boyId?: string, forceStatus?: boolean) => {
     const norm = boyName.trim().toUpperCase();
-    const boyHasBills = (rosterSummaries[norm]?.total_deliveries ?? 0) > 0;
+    // A boy with bills already recorded (cloud roster OR the list currently in
+    // memory) cannot be "no supply". Checking only the roster missed bills that
+    // were just scanned and not yet merged into the roster snapshot.
+    const boyHasBills =
+      (rosterSummaries[norm]?.total_deliveries ?? 0) > 0 ||
+      (selectedBoyRef.current?.name.trim().toUpperCase() === norm &&
+        entriesRef.current.length > 0);
     const prevArchived = new Set(archivedBoyNames);
     const prevNoSupply = new Set(noSupplyBoyNames);
     const isCurrentlyNoSupply = prevNoSupply.has(norm);
@@ -561,6 +584,10 @@ export const StaffDayEndSummary: React.FC = () => {
       toast.error(`Cannot mark ${boyName} as No Supply because bills are already recorded!`, { id: `nosupply-${norm}` });
       return;
     }
+
+    // Ignore a second tap while the first write is in flight.
+    if (pendingStatusRef.current.has(norm)) return;
+    pendingStatusRef.current.add(norm);
 
     // 1. Instant local reactive update
     setNoSupplyBoyNames((prev) => {
@@ -590,7 +617,6 @@ export const StaffDayEndSummary: React.FC = () => {
     }
 
     // 2. Persist to cloud. Only announce success if the DB write really worked.
-    pendingStatusRef.current.add(norm);
     let saved = false;
     try {
       saved = await toggleBoyNoSupply(reportDate, boyName, boyId, nextStatus);
@@ -672,40 +698,34 @@ export const StaffDayEndSummary: React.FC = () => {
   }, [activeBpclReport, entries, selectedBoy]);
 
   const activeBoys = useMemo(() => {
-    const query = boySearchQuery.trim().toLowerCase();
     return deliveryBoys.filter((boy) => {
       const norm = boy.name.trim().toUpperCase();
       const isArchived = archivedBoyNames.has(norm);
       const boyHasBills = (rosterSummaries[norm]?.total_deliveries ?? 0) > 0;
       const isNoSupply = noSupplyBoyNames.has(norm) && !boyHasBills;
-      const matchesSearch = !query || boy.name.toLowerCase().includes(query);
-      return !isArchived && !isNoSupply && matchesSearch;
+      return !isArchived && !isNoSupply;
     });
-  }, [deliveryBoys, archivedBoyNames, noSupplyBoyNames, boySearchQuery, rosterSummaries]);
+  }, [deliveryBoys, archivedBoyNames, noSupplyBoyNames, rosterSummaries]);
 
   const archivedBoys = useMemo(() => {
-    const query = boySearchQuery.trim().toLowerCase();
     return deliveryBoys.filter((boy) => {
       const norm = boy.name.trim().toUpperCase();
       const boyHasBills = (rosterSummaries[norm]?.total_deliveries ?? 0) > 0;
       // No-supply boys have their own section; never list them twice.
       const isNoSupply = noSupplyBoyNames.has(norm) && !boyHasBills;
       const isArchived = archivedBoyNames.has(norm) && !isNoSupply;
-      const matchesSearch = !query || boy.name.toLowerCase().includes(query);
-      return isArchived && matchesSearch;
+      return isArchived;
     });
-  }, [deliveryBoys, archivedBoyNames, noSupplyBoyNames, rosterSummaries, boySearchQuery]);
+  }, [deliveryBoys, archivedBoyNames, noSupplyBoyNames, rosterSummaries]);
 
   const noSupplyBoys = useMemo(() => {
-    const query = boySearchQuery.trim().toLowerCase();
     return deliveryBoys.filter((boy) => {
       const norm = boy.name.trim().toUpperCase();
       const boyHasBills = (rosterSummaries[norm]?.total_deliveries ?? 0) > 0;
       const isNoSupply = noSupplyBoyNames.has(norm) && !boyHasBills;
-      const matchesSearch = !query || boy.name.toLowerCase().includes(query);
-      return isNoSupply && matchesSearch;
+      return isNoSupply;
     });
-  }, [deliveryBoys, noSupplyBoyNames, boySearchQuery, rosterSummaries]);
+  }, [deliveryBoys, noSupplyBoyNames, rosterSummaries]);
 
   const totalDownsideCount = archivedBoys.length + noSupplyBoys.length;
 
@@ -1054,7 +1074,9 @@ export const StaffDayEndSummary: React.FC = () => {
     } catch (err) {
       console.warn('Failed to load roster summaries:', err);
     } finally {
-      if (!isSilent) {
+      // A stale request for the previous date must not hide the loading state
+      // of the date the user is now viewing.
+      if (!isSilent && reportDateRef.current === dateStr) {
         setIsLoadingRoster(false);
       }
     }
@@ -1073,6 +1095,7 @@ export const StaffDayEndSummary: React.FC = () => {
     try {
       const map = await fetchAllBpclReportsForDate(dateStr, { force: true });
       if (reportDateRef.current !== dateStr) return;
+      bpclMapDateRef.current = dateStr;
       setBpclReportsMap(map);
       const selectedNorm = selectedBoyRef.current?.name.trim().toUpperCase();
       if (selectedNorm) setActiveBpclReport(map[selectedNorm] || null);
@@ -1151,9 +1174,15 @@ export const StaffDayEndSummary: React.FC = () => {
 
   // 3. Load Bills for Selected Delivery Boy (with resilient Local Working Draft protection)
   const loadBillsForSelectedBoy = useCallback(async (boy: DeliveryBoy, dateStr: string) => {
-    // An explicit replace (delete / clear) is writing right now: do not read or
-    // claim a list until it finishes, or the stale cloud copy would be restored.
-    if (explicitWritePromiseRef.current) return;
+    // An explicit replace (delete / clear) is writing right now. Wait for it
+    // instead of returning an empty list: the old `return` left the newly
+    // selected boy with no bills until a manual refresh.
+    const pendingWrite = explicitWritePromiseRef.current;
+    if (pendingWrite) {
+      try {
+        await pendingWrite;
+      } catch (_) {}
+    }
     try {
       const normName = boy.name.trim().toUpperCase();
       // Claim ownership of the list at the exact moment we hand it to React.
@@ -1353,41 +1382,79 @@ export const StaffDayEndSummary: React.FC = () => {
     // 6. Fetch authoritative bills for the target boy
     await loadBillsForSelectedBoy(targetBoy, reportDate);
 
+    // A second, faster click may have selected another boy while this load was
+    // in flight. Never attach this boy's BPCL report to the newer selection.
+    if (selectedBoyRef.current?.name.trim().toUpperCase() !== targetNorm) return;
+
     // 7. Load BPCL AI Report for the target boy
     setActiveBpclReport(bpclReportsMap[targetNorm] || null);
     fetchBpclReport(reportDate, targetBoy.name, targetBoy.id).then((rep) => {
-      if (rep) {
-        setActiveBpclReport(rep);
-        setBpclReportsMap((prev) => ({ ...prev, [targetNorm]: rep }));
-      }
+      if (!rep) return;
+      if (selectedBoyRef.current?.name.trim().toUpperCase() !== targetNorm) return;
+      setActiveBpclReport(rep);
+      setBpclReportsMap((prev) => ({ ...prev, [targetNorm]: rep }));
     });
   }, [selectedBoy, hasUnsavedChanges, reportDate, loadBillsForSelectedBoy, bpclReportsMap]);
+
+  // Single source of truth for the 1-click "Bills Checked Done" toggle.
+  // The old handlers ignored the boolean result of the database write, so a
+  // failed save still showed a success toast and the badge never changed.
+  const handleSetBoyCheckedDone = useCallback(
+    async (boy: DeliveryBoy, nextStatus: boolean) => {
+      const norm = boy.name.trim().toUpperCase();
+      let saved = false;
+      try {
+        saved = await toggleBillsCheckedDone(reportDate, boy.name, boy.id, nextStatus);
+      } catch (err) {
+        console.warn('Could not save checked-done status:', err);
+      }
+
+      if (!saved) {
+        toast.error(`Could not save Checked Done for ${boy.name}. Please retry.`, {
+          id: `checked-${norm}`,
+        });
+        return;
+      }
+
+      try {
+        const updated = await fetchAllBpclReportsForDate(reportDate, { force: true });
+        if (reportDateRef.current === reportDate) {
+          setBpclReportsMap(updated);
+          if (selectedBoyRef.current?.name.trim().toUpperCase() === norm) {
+            setActiveBpclReport(updated[norm] || null);
+          }
+        }
+      } catch (err) {
+        console.warn('Could not refresh BPCL status after checked toggle:', err);
+      }
+
+      toast.success(
+        nextStatus
+          ? `Marked ${boy.name}'s bills as Checked Done!`
+          : `Unmarked Checked Done for ${boy.name}`,
+        { id: `checked-${norm}` }
+      );
+    },
+    [reportDate]
+  );
 
   // Toggle "Bills Checked Done" for active selected delivery boy
   const handleToggleActiveCheckedDone = async () => {
     if (!selectedBoy) return;
     const norm = selectedBoy.name.trim().toUpperCase();
-    const currentStatus = activeBpclReport?.checked_done ?? false;
-    const nextStatus = !currentStatus;
-
-    await toggleBillsCheckedDone(reportDate, selectedBoy.name, selectedBoy.id, nextStatus);
-    const updated = await fetchBpclReport(reportDate, selectedBoy.name, selectedBoy.id);
-    if (updated) {
-      setActiveBpclReport(updated);
-      setBpclReportsMap((prev) => ({ ...prev, [norm]: updated }));
-    }
-    toast.success(
-      nextStatus
-        ? `Marked ${selectedBoy.name}'s bills as Checked Done!`
-        : `Unmarked Checked Done for ${selectedBoy.name}`
-    );
+    const currentStatus =
+      bpclReportsMap[norm]?.checked_done ?? activeBpclReport?.checked_done ?? false;
+    await handleSetBoyCheckedDone(selectedBoy, !currentStatus);
   };
 
   // Helper to check if a consumer number is registered in BPCL online_bills for the active boy
   const isBpclOnlineBill = useCallback((consumerNo: string): boolean => {
     if (!activeBpclReport?.online_bills) return false;
-    const norm = consumerNo.trim().toLowerCase();
-    return activeBpclReport.online_bills.some((b) => b.consumer_number.trim().toLowerCase() === norm);
+    const key = numberKey(consumerNo);
+    if (!key) return false;
+    return activeBpclReport.online_bills.some(
+      (b) => numberKey(b.consumer_number) === key
+    );
   }, [activeBpclReport]);
 
   // 1-click Add a Pending BPCL Bill into Completed Deliveries
@@ -1395,6 +1462,10 @@ export const StaffDayEndSummary: React.FC = () => {
     const rawNumber = (bill.consumer_number || '').trim();
     if (!rawNumber) return;
     const billKey = numberKey(rawNumber);
+
+    // Bind the background enrichment to the list it was started for.
+    const ownerNorm = selectedBoyRef.current?.name.trim().toUpperCase() || '';
+    const ownerDate = reportDateRef.current;
 
     if (entriesRef.current.some((e) => numberKey(e.consumer_number) === billKey)) {
       toast('This consumer is already in Completed Deliveries', { icon: 'ℹ️' });
@@ -1435,8 +1506,25 @@ export const StaffDayEndSummary: React.FC = () => {
     void matchConsumerWithDatabase(rawNumber, bill.consumer_name)
       .then((match) => {
         if (!match?.found) return;
-        setEntries((prev) =>
-          prev.map((entry) =>
+        if (
+          selectedBoyRef.current?.name.trim().toUpperCase() !== ownerNorm ||
+          reportDateRef.current !== ownerDate
+        ) {
+          return;
+        }
+        const matchKey = numberKey(match.consumer_number);
+        setEntries((prev) => {
+          // The matcher can return a corrected number (leading-zero / OCR
+          // variant). If that corrected number is already in the list, keep the
+          // existing row instead of creating a duplicate cons number.
+          const conflict = prev.some(
+            (entry) =>
+              numberKey(entry.consumer_number) === matchKey &&
+              numberKey(entry.consumer_number) !== billKey
+          );
+          if (conflict) return prev;
+
+          return prev.map((entry) =>
             numberKey(entry.consumer_number) === billKey
               ? {
                   ...entry,
@@ -1448,8 +1536,8 @@ export const StaffDayEndSummary: React.FC = () => {
                   found: true,
                 }
               : entry
-          )
-        );
+          );
+        });
       })
       .catch(() => {});
   };
@@ -1467,14 +1555,14 @@ export const StaffDayEndSummary: React.FC = () => {
     }
 
     const onlineConsSet = new Set(
-      report.online_bills.map((b) => b.consumer_number.trim().toLowerCase())
+      report.online_bills.map((b) => numberKey(b.consumer_number)).filter(Boolean)
     );
 
     let convertedCount = 0;
     let flaggedCount = 0;
     const updatedEntries = currentEntries.map((entry) => {
-      const norm = entry.consumer_number.trim().toLowerCase();
-      if (!onlineConsSet.has(norm)) return entry;
+      const key = numberKey(entry.consumer_number);
+      if (!key || !onlineConsSet.has(key)) return entry;
 
       if (entry.payment_mode === 'CASH') {
         convertedCount++;
@@ -1508,12 +1596,14 @@ export const StaffDayEndSummary: React.FC = () => {
   // The entries change is what schedules the save; no side effects inside the
   // state updater (React may run updaters more than once).
   const handleConvertBillToOnline = useCallback((consumerNo: string) => {
-    const norm = consumerNo.trim().toLowerCase();
+    const key = numberKey(consumerNo);
     setEntries((prev) => {
-      const idx = prev.findIndex((e) => e.consumer_number.trim().toLowerCase() === norm);
+      const idx = prev.findIndex((e) => numberKey(e.consumer_number) === key);
       if (idx === -1) return prev;
       const updated = [...prev];
-      updated[idx] = { ...updated[idx], payment_mode: 'UPI' };
+      // A bill confirmed by the BPCL online list must be flagged as BPCL-paid,
+      // not as an ordinary UPI/QR payment; Staff Book reports them separately.
+      updated[idx] = { ...updated[idx], payment_mode: 'UPI', bpcl_paid: true };
       return updated;
     });
     setHasUnsavedChanges(true);
@@ -1585,7 +1675,41 @@ export const StaffDayEndSummary: React.FC = () => {
           entries: currentEntries as any,
           supervisor_phone: supervisorPhone,
           sender_session_id: sessionClientIdRef.current,
-        }).catch(() => {});
+        })
+          .then((result) => {
+            if (!result.success) return;
+            // Do not mark the list saved if new bills were scanned while this
+            // background save was in flight.
+            const latest = entriesRef.current;
+            if (
+              dayEndEntrySignature(latest) !== dayEndEntrySignature(currentEntries)
+            ) {
+              return;
+            }
+            lastSavedSignatureRef.current = {
+              date: currentDate,
+              agent: normName,
+              signature: dayEndEntrySignature(currentEntries),
+            };
+            setLastSavedTime(
+              new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+            );
+            setHasUnsavedChanges(false);
+            try {
+              const rawDraft = localStorage.getItem(draftKey);
+              if (rawDraft) {
+                const parsed = JSON.parse(rawDraft);
+                if (
+                  Array.isArray(parsed.entries) &&
+                  dayEndEntrySignature(parsed.entries) ===
+                    dayEndEntrySignature(currentEntries)
+                ) {
+                  localStorage.removeItem(draftKey);
+                }
+              }
+            } catch (_) {}
+          })
+          .catch(() => {});
       }
     };
 
@@ -2042,6 +2166,16 @@ export const StaffDayEndSummary: React.FC = () => {
       return;
     }
 
+    // Bind this save to the boy/date it was started for. The operator can tap
+    // another boy while the request is in flight; the success handlers must not
+    // then mark THAT list saved or write this roster count into another date.
+    const savedDate = reportDate;
+    const savedBoy = selectedBoy;
+    const savedNorm = savedBoy.name.trim().toUpperCase();
+    const isSameSelection = () =>
+      reportDateRef.current === savedDate &&
+      selectedBoyRef.current?.name.trim().toUpperCase() === savedNorm;
+
     // Anti-Fraud Warning Guard: Check if there are duplicate bills claimed (today or last 7 days)
     const duplicateList = entries.filter((e) => {
       // Use the live claim map; a stored duplicate flag may be stale after a delete.
@@ -2071,9 +2205,9 @@ export const StaffDayEndSummary: React.FC = () => {
       const staffName = session?.user?.user_metadata?.name || session?.user?.email?.split('@')[0] || 'Staff';
 
       const result = await saveDayEndReportToDatabase({
-        report_date: reportDate,
-        agent_id: selectedBoy.id,
-        agent_name: selectedBoy.name,
+        report_date: savedDate,
+        agent_id: savedBoy.id,
+        agent_name: savedBoy.name,
         entries,
         scanned_by_staff: staffName,
         supervisor_phone: supervisorPhone,
@@ -2089,48 +2223,53 @@ export const StaffDayEndSummary: React.FC = () => {
       }
 
       const nowFormatted = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      setLastSavedTime(nowFormatted);
-      setHasUnsavedChanges(false);
+      if (isSameSelection()) {
+        setLastSavedTime(nowFormatted);
+        setHasUnsavedChanges(false);
+      }
 
       // Instantly update local roster state so scam alerts and bills refresh immediately!
-      const normName = selectedBoy.name.trim().toUpperCase();
       lastSavedSignatureRef.current = {
-        date: reportDate,
-        agent: normName,
+        date: savedDate,
+        agent: savedNorm,
         signature: dayEndEntrySignature(entries),
       };
 
       // The cloud has the list; keep localStorage from growing forever.
       try {
-        localStorage.removeItem(getWorkingDraftKey(reportDate, normName));
+        localStorage.removeItem(getWorkingDraftKey(savedDate, savedNorm));
       } catch (_) {}
 
-      setRosterSummaries((prev) => ({
-        ...prev,
-        [normName]: {
-          ...prev[normName],
-          report_date: reportDate,
-          agent_id: selectedBoy.id,
-          agent_name: selectedBoy.name,
-          total_deliveries: entries.length,
-          domestic_14kg: entries.filter((e) => e.cylinder_type === '14.2KG_STD').length,
-          composite_10kg: entries.filter((e) => e.cylinder_type === '10KG_LITE').length,
-          commercial_19kg: entries.filter((e) => e.cylinder_type === '19KG_COMM').length,
-          empties_collected: entries.filter((e) => e.empty_collected).length,
-          cash_count: entries.filter((e) => e.payment_mode === 'CASH').length,
-          upi_count: entries.filter((e) => e.payment_mode === 'UPI').length,
-          due_count: entries.filter((e) => e.payment_mode === 'DUE').length,
-          entries: [...entries],
-          updated_at: new Date().toISOString(),
-        },
-      }));
+      if (reportDateRef.current === savedDate) {
+        setRosterSummaries((prev) => ({
+          ...prev,
+          [savedNorm]: {
+            ...prev[savedNorm],
+            report_date: savedDate,
+            agent_id: savedBoy.id,
+            agent_name: savedBoy.name,
+            total_deliveries: entries.length,
+            domestic_14kg: entries.filter((e) => e.cylinder_type === '14.2KG_STD').length,
+            composite_10kg: entries.filter((e) => e.cylinder_type === '10KG_LITE').length,
+            commercial_19kg: entries.filter((e) => e.cylinder_type === '19KG_COMM').length,
+            empties_collected: entries.filter((e) => e.empty_collected).length,
+            cash_count: entries.filter((e) => e.payment_mode === 'CASH').length,
+            upi_count: entries.filter((e) => e.payment_mode === 'UPI').length,
+            due_count: entries.filter((e) => e.payment_mode === 'DUE').length,
+            entries: [...entries],
+            updated_at: new Date().toISOString(),
+          },
+        }));
+      }
 
-      await loadRosterData(reportDate);
+      // Refresh the roster quietly in the background. The old non-silent call
+      // replaced this screen with the full-page roster spinner after every save.
+      void loadRosterData(savedDate, true);
 
       toast.success(
         entries.length === 0
-          ? `✅ Cleared bills for ${selectedBoy.name} in database!`
-          : `✅ Saved ${entries.length} bills for ${selectedBoy.name} in database!`,
+          ? `✅ Cleared bills for ${savedBoy.name} in database!`
+          : `✅ Saved ${entries.length} bills for ${savedBoy.name} in database!`,
         { id: toastId }
       );
     } catch (err: any) {
@@ -2205,6 +2344,9 @@ export const StaffDayEndSummary: React.FC = () => {
     // write them into the new date's local key (a local-only "status change").
     pendingStatusRef.current.clear();
     bpclMapDateRef.current = null;
+    // Do not let the previous date's 30-second throttle suppress the first
+    // pending/online refresh of the date now being opened.
+    lastBpclRefreshAtRef.current = 0;
     try {
       const storedArchived = localStorage.getItem(`bgcls_archived_boys_${newDate}`);
       setArchivedBoyNames(storedArchived ? new Set(JSON.parse(storedArchived)) : new Set());
@@ -2268,7 +2410,8 @@ export const StaffDayEndSummary: React.FC = () => {
 
   // 9. Select Consumer from Suggestion
   const handleSelectSuggestion = (consumer: Consumer) => {
-    if (entries.some((e) => e.consumer_number.toLowerCase() === consumer.consumer_number.toLowerCase())) {
+    const consumerKey = numberKey(consumer.consumer_number);
+    if (entries.some((e) => numberKey(e.consumer_number) === consumerKey)) {
       toast.error(`Consumer #${consumer.consumer_number} is already added`);
       setShowSuggestions(false);
       return;
@@ -2312,14 +2455,17 @@ export const StaffDayEndSummary: React.FC = () => {
     e.preventDefault();
     const cleanInput = singleInput.trim();
     if (!cleanInput) return;
+    const cleanKey = numberKey(cleanInput);
 
-    if (entries.some((e) => e.consumer_number.toLowerCase() === cleanInput.toLowerCase())) {
+    if (entries.some((e) => numberKey(e.consumer_number) === cleanKey)) {
       toast.error('Consumer number already added');
       return;
     }
 
     if (suggestions.length > 0) {
-      const exactMatch = suggestions.find((s) => s.consumer_number.toLowerCase() === cleanInput.toLowerCase());
+      const exactMatch = suggestions.find(
+        (s) => numberKey(s.consumer_number) === numberKey(cleanInput)
+      );
       if (exactMatch) {
         handleSelectSuggestion(exactMatch);
         return;
@@ -2328,7 +2474,7 @@ export const StaffDayEndSummary: React.FC = () => {
 
     const match = await matchConsumerWithDatabase(cleanInput);
     if (match.found) {
-      if (entries.some((e) => e.consumer_number.toLowerCase() === match.consumer_number.toLowerCase())) {
+      if (entries.some((e) => numberKey(e.consumer_number) === numberKey(match.consumer_number))) {
         toast.error(`Consumer #${match.consumer_number} is already added`);
         return;
       }
@@ -2413,7 +2559,9 @@ export const StaffDayEndSummary: React.FC = () => {
     try {
       const parsedNumbers = rawInput
         .split(/[\s,\n;]+/)
-        .map((num) => num.replace(/[^a-zA-Z0-9]/g, '').trim())
+        // Keep digits only: pasting a copied line such as "Cons No: 20365944"
+        // used to add junk entries ("ConsNo20365944", "No").
+        .map((num) => num.replace(/[^0-9]/g, '').trim())
         .filter((num) => num.length > 0);
 
       if (parsedNumbers.length === 0) {
@@ -2422,8 +2570,18 @@ export const StaffDayEndSummary: React.FC = () => {
         return;
       }
 
-      const existingSet = new Set(entries.map((e) => e.consumer_number.toLowerCase()));
-      const uniqueNewNumbers = Array.from(new Set(parsedNumbers)).filter((num) => !existingSet.has(num.toLowerCase()));
+      const existingKeys = new Set(
+        entries.map((e) => numberKey(e.consumer_number)).filter(Boolean)
+      );
+      // De-duplicate on the normalized key too, so "0117231569" and
+      // "117231569" (or a dot-matrix OCR variant) cannot both be added.
+      const seenKeys = new Set<string>();
+      const uniqueNewNumbers = parsedNumbers.filter((num) => {
+        const key = numberKey(num);
+        if (!key || existingKeys.has(key) || seenKeys.has(key)) return false;
+        seenKeys.add(key);
+        return true;
+      });
 
       if (uniqueNewNumbers.length === 0) {
         toast.error('All entered consumer numbers are already in the list');
@@ -2438,7 +2596,7 @@ export const StaffDayEndSummary: React.FC = () => {
 
       const resolvedMap = new Map<string, ItemEntry>();
       localMatches.forEach((match) => {
-        resolvedMap.set(match.consumer_number.toLowerCase(), {
+        resolvedMap.set(numberKey(match.consumer_number), {
           consumer_id: match.id,
           consumer_number: match.consumer_number,
           consumer_name: match.consumer_name,
@@ -2455,7 +2613,7 @@ export const StaffDayEndSummary: React.FC = () => {
       });
 
       const finalResolved: ItemEntry[] = uniqueNewNumbers.map((num) => {
-        const found = resolvedMap.get(num.toLowerCase());
+        const found = resolvedMap.get(numberKey(num));
         const otherClaimant = crossAgentClaimedMap[numberKey(num)];
         if (found) {
           return {
@@ -2629,6 +2787,15 @@ export const StaffDayEndSummary: React.FC = () => {
 
     const normName = selectedBoy.name.trim().toUpperCase();
 
+    // The restore path below must only touch the list it was opened from. If
+    // the operator switched boy/date while the delete was saving, injecting the
+    // old bill would contaminate the new list.
+    const isSameContext = () =>
+      reportDateRef.current === reportDate &&
+      selectedBoyRef.current?.name.trim().toUpperCase() === normName &&
+      entriesContextRef.current?.date === reportDate &&
+      entriesContextRef.current?.agent === normName;
+
     // Cancel the pending debounce before the replace, otherwise a merge save
     // can run concurrently and re-add the bill from the old cloud copy.
     if (autoSaveTimerRef.current) {
@@ -2691,12 +2858,14 @@ export const StaffDayEndSummary: React.FC = () => {
       const result = await deletePromise;
       if (!result.success) {
         // Put the bill back so the screen always matches the database.
-        setEntries((prev) =>
-          prev.some((e) => numberKey(e.consumer_number) === removeKey)
-            ? prev
-            : [itemToRemove, ...prev]
-        );
-        setHasUnsavedChanges(true);
+        if (isSameContext()) {
+          setEntries((prev) =>
+            prev.some((e) => numberKey(e.consumer_number) === removeKey)
+              ? prev
+              : [itemToRemove, ...prev]
+          );
+          setHasUnsavedChanges(true);
+        }
         toast.error(
           result.error ||
             `Could not delete #${itemToRemove.consumer_number}. It was restored so nothing is lost.`
@@ -2726,28 +2895,32 @@ export const StaffDayEndSummary: React.FC = () => {
       } catch (_) {}
 
       const nowFormatted = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-      setLastSavedTime(nowFormatted);
+      if (isSameContext()) {
+        setLastSavedTime(nowFormatted);
+      }
 
       // Update roster summaries immediately in React state
-      setRosterSummaries((prev) => ({
-        ...prev,
-        [normName]: {
-          ...prev[normName],
-          report_date: reportDate,
-          agent_id: selectedBoy.id,
-          agent_name: selectedBoy.name,
-          total_deliveries: updated.length,
-          domestic_14kg: updated.filter((e) => e.cylinder_type === '14.2KG_STD').length,
-          composite_10kg: updated.filter((e) => e.cylinder_type === '10KG_LITE').length,
-          commercial_19kg: updated.filter((e) => e.cylinder_type === '19KG_COMM').length,
-          empties_collected: updated.filter((e) => e.empty_collected).length,
-          cash_count: updated.filter((e) => e.payment_mode === 'CASH').length,
-          upi_count: updated.filter((e) => e.payment_mode === 'UPI').length,
-          due_count: updated.filter((e) => e.payment_mode === 'DUE').length,
-          entries: [...updated],
-          updated_at: new Date().toISOString(),
-        },
-      }));
+      if (reportDateRef.current === reportDate) {
+        setRosterSummaries((prev) => ({
+          ...prev,
+          [normName]: {
+            ...prev[normName],
+            report_date: reportDate,
+            agent_id: selectedBoy.id,
+            agent_name: selectedBoy.name,
+            total_deliveries: updated.length,
+            domestic_14kg: updated.filter((e) => e.cylinder_type === '14.2KG_STD').length,
+            composite_10kg: updated.filter((e) => e.cylinder_type === '10KG_LITE').length,
+            commercial_19kg: updated.filter((e) => e.cylinder_type === '19KG_COMM').length,
+            empties_collected: updated.filter((e) => e.empty_collected).length,
+            cash_count: updated.filter((e) => e.payment_mode === 'CASH').length,
+            upi_count: updated.filter((e) => e.payment_mode === 'UPI').length,
+            due_count: updated.filter((e) => e.payment_mode === 'DUE').length,
+            entries: [...updated],
+            updated_at: new Date().toISOString(),
+          },
+        }));
+      }
 
       // Background refresh only: the deletion is already saved and verified.
       invalidatePast7DaysCache();
@@ -2755,12 +2928,14 @@ export const StaffDayEndSummary: React.FC = () => {
 
       toast.success(`Removed #${itemToRemove.consumer_number} & synced to database!`);
     } catch (err: any) {
-      setEntries((prev) =>
-        prev.some((e) => numberKey(e.consumer_number) === removeKey)
-          ? prev
-          : [itemToRemove, ...prev]
-      );
-      setHasUnsavedChanges(true);
+      if (isSameContext()) {
+        setEntries((prev) =>
+          prev.some((e) => numberKey(e.consumer_number) === removeKey)
+            ? prev
+            : [itemToRemove, ...prev]
+        );
+        setHasUnsavedChanges(true);
+      }
       toast.error(
         `Could not delete #${itemToRemove.consumer_number}: ${err?.message || 'network error'}. It was restored.`
       );
@@ -2813,6 +2988,10 @@ export const StaffDayEndSummary: React.FC = () => {
       return;
     }
 
+    // A late save for the previous date must not overwrite the load map now
+    // displayed for another date.
+    if (reportDateRef.current !== reportDate) return;
+
     setSettlementLoadsMap((prev) => ({
       ...prev,
       [norm]: {
@@ -2840,6 +3019,14 @@ export const StaffDayEndSummary: React.FC = () => {
     const previousEntries = entriesRef.current;
     const normName = selectedBoy.name.trim().toUpperCase();
 
+    // Restoring the cleared list must not inject it into a different boy/date
+    // if the operator switches while the clear is saving.
+    const isSameContext = () =>
+      reportDateRef.current === reportDate &&
+      selectedBoyRef.current?.name.trim().toUpperCase() === normName &&
+      entriesContextRef.current?.date === reportDate &&
+      entriesContextRef.current?.agent === normName;
+
     if (autoSaveTimerRef.current) {
       clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
@@ -2863,8 +3050,10 @@ export const StaffDayEndSummary: React.FC = () => {
     try {
       const result = await clearPromise;
       if (!result.success) {
-        setEntries(previousEntries);
-        setHasUnsavedChanges(true);
+        if (isSameContext()) {
+          setEntries(previousEntries);
+          setHasUnsavedChanges(true);
+        }
         toast.error(result.error || 'Could not clear the bills. Nothing was removed.');
         return;
       }
@@ -2879,35 +3068,41 @@ export const StaffDayEndSummary: React.FC = () => {
         localStorage.removeItem(getWorkingDraftKey(reportDate, normName));
       } catch (_) {}
 
-      setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
-      setHasUnsavedChanges(false);
+      if (isSameContext()) {
+        setLastSavedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+        setHasUnsavedChanges(false);
+      }
 
-      setRosterSummaries((prev) => ({
-        ...prev,
-        [normName]: {
-          ...prev[normName],
-          report_date: reportDate,
-          agent_id: selectedBoy.id,
-          agent_name: selectedBoy.name,
-          total_deliveries: 0,
-          domestic_14kg: 0,
-          composite_10kg: 0,
-          commercial_19kg: 0,
-          empties_collected: 0,
-          cash_count: 0,
-          upi_count: 0,
-          due_count: 0,
-          entries: [],
-          updated_at: new Date().toISOString(),
-        },
-      }));
+      if (reportDateRef.current === reportDate) {
+        setRosterSummaries((prev) => ({
+          ...prev,
+          [normName]: {
+            ...prev[normName],
+            report_date: reportDate,
+            agent_id: selectedBoy.id,
+            agent_name: selectedBoy.name,
+            total_deliveries: 0,
+            domestic_14kg: 0,
+            composite_10kg: 0,
+            commercial_19kg: 0,
+            empties_collected: 0,
+            cash_count: 0,
+            upi_count: 0,
+            due_count: 0,
+            entries: [],
+            updated_at: new Date().toISOString(),
+          },
+        }));
+      }
 
       invalidatePast7DaysCache();
       void loadRosterData(reportDate, true);
       toast.success(`Cleared all bills for ${selectedBoy.name} & updated database!`);
     } catch (err: any) {
-      setEntries(previousEntries);
-      setHasUnsavedChanges(true);
+      if (isSameContext()) {
+        setEntries(previousEntries);
+        setHasUnsavedChanges(true);
+      }
       toast.error(`Could not clear the bills: ${err?.message || 'network error'}`);
     } finally {
       if (explicitWritePromiseRef.current === clearPromise) {
@@ -2951,7 +3146,23 @@ export const StaffDayEndSummary: React.FC = () => {
       return;
     }
     const csv = entries.map((e) => e.consumer_number).join(',');
-    await navigator.clipboard.writeText(csv);
+    try {
+      await navigator.clipboard.writeText(csv);
+    } catch (_) {
+      // Older Android WebViews have no async Clipboard API on insecure
+      // contexts; fall back to the legacy selection copy.
+      const textarea = document.createElement('textarea');
+      textarea.value = csv;
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      document.body.appendChild(textarea);
+      textarea.select();
+      try {
+        document.execCommand('copy');
+      } finally {
+        document.body.removeChild(textarea);
+      }
+    }
     setCopiedCsv(true);
     toast.success('Copied CSV numbers!');
     setTimeout(() => setCopiedCsv(false), 2000);
@@ -3266,10 +3477,8 @@ export const StaffDayEndSummary: React.FC = () => {
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                setSelectedBoy(boy);
-                selectedBoyRef.current = boy;
-                const norm = boy.name.trim().toUpperCase();
-                setActiveBpclReport(bpclReportsMap[norm] || null);
+                // Open this boy's report without touching the scan selection.
+                setBpclModalBoy(boy);
                 setIsBpclModalOpen(true);
               }}
               className={`px-2.5 py-1 rounded-xl border transition-all active:scale-95 flex items-center gap-1 text-[11px] font-bold shadow-2xs ${
@@ -3316,15 +3525,9 @@ export const StaffDayEndSummary: React.FC = () => {
                 {!isCheckedDone ? (
                   <button
                     type="button"
-                    onClick={async (e) => {
+                    onClick={(e) => {
                       e.stopPropagation();
-                      await toggleBillsCheckedDone(reportDate, boy.name, boy.id, true);
-                      const updated = await fetchAllBpclReportsForDate(reportDate, { force: true });
-                      setBpclReportsMap(updated);
-                      if (selectedBoyRef.current?.name.trim().toUpperCase() === normName) {
-                        setActiveBpclReport(updated[normName] || null);
-                      }
-                      toast.success(`Marked bills checked done for ${boy.name}`);
+                      void handleSetBoyCheckedDone(boy, true);
                     }}
                     className="px-2.5 py-1 rounded-xl text-[11px] font-bold bg-white text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 border border-slate-300 hover:border-emerald-400 transition-all shadow-2xs flex items-center gap-1 active:scale-95"
                     title="Click to mark bills checked done"
@@ -3334,15 +3537,9 @@ export const StaffDayEndSummary: React.FC = () => {
                 ) : (
                   <button
                     type="button"
-                    onClick={async (e) => {
+                    onClick={(e) => {
                       e.stopPropagation();
-                      await toggleBillsCheckedDone(reportDate, boy.name, boy.id, false);
-                      const updated = await fetchAllBpclReportsForDate(reportDate, { force: true });
-                      setBpclReportsMap(updated);
-                      if (selectedBoyRef.current?.name.trim().toUpperCase() === normName) {
-                        setActiveBpclReport(updated[normName] || null);
-                      }
-                      toast.success(`Unchecked bills for ${boy.name}`);
+                      void handleSetBoyCheckedDone(boy, false);
                     }}
                     className="px-2.5 py-1 rounded-xl text-[11px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-300 transition-all shadow-2xs flex items-center gap-1 active:scale-95"
                     title="Click to unmark checked done"
@@ -3408,6 +3605,11 @@ export const StaffDayEndSummary: React.FC = () => {
       </div>
     );
   };
+
+  const bpclModalTarget = bpclModalBoy || selectedBoy;
+  const bpclModalTargetNorm = bpclModalTarget
+    ? bpclModalTarget.name.trim().toUpperCase()
+    : '';
 
   return (
     <div className="min-h-screen bg-slate-100 pb-56 pt-3 px-3 max-w-2xl mx-auto font-sans print:p-0 print:m-0 print:bg-white print:max-w-none print:pb-0 print:min-h-0">
@@ -3559,7 +3761,12 @@ export const StaffDayEndSummary: React.FC = () => {
             </div>
 
             <button
-              onClick={() => setIsBoyDropdownOpen(!isBoyDropdownOpen)}
+              onClick={() => {
+                // Closing the Switch Boy dropdown must clear its filter; it used
+                // to stay applied invisibly and hide roster cards.
+                if (isBoyDropdownOpen) setBoySearchQuery('');
+                setIsBoyDropdownOpen(!isBoyDropdownOpen);
+              }}
               className="bg-white/20 hover:bg-white/30 text-white font-bold px-3 py-1.5 rounded-xl text-xs flex items-center gap-1 transition-all active:scale-95 shrink-0"
             >
               Switch Boy <ChevronDown className={`w-3.5 h-3.5 transition-transform ${isBoyDropdownOpen ? 'rotate-180' : ''}`} />
@@ -4024,7 +4231,7 @@ export const StaffDayEndSummary: React.FC = () => {
 
               <button
                 onClick={handleSaveToDatabase}
-                disabled={isSavingDb}
+                disabled={isSavingDb || (entries.length === 0 && !hasUnsavedChanges)}
                 className={`flex-1 sm:flex-initial justify-center active:scale-95 font-black px-3.5 py-1.5 rounded-xl text-xs flex items-center gap-1.5 shadow-md transition-all shrink-0 ${
                   hasUnsavedChanges
                     ? 'bg-amber-400 hover:bg-amber-300 text-slate-950 ring-2 ring-amber-300 shadow-amber-500/30 animate-pulse'
@@ -4185,7 +4392,10 @@ export const StaffDayEndSummary: React.FC = () => {
             reportDate={reportDate}
             scannedEntries={entries}
             loadCount={selectedBoyLoad}
-            onOpenPasteModal={() => setIsBpclModalOpen(true)}
+            onOpenPasteModal={() => {
+              setBpclModalBoy(selectedBoy);
+              setIsBpclModalOpen(true);
+            }}
             onToggleCheckedDone={handleToggleActiveCheckedDone}
             onAddBillToScanned={handleAddPendingBillToScanned}
             onOpenExportAllOnline={() => setIsExportOnlineModalOpen(true)}
@@ -4389,7 +4599,9 @@ export const StaffDayEndSummary: React.FC = () => {
             ) : (
               <div className="space-y-2 pr-0.5">
                 {displayedEntries.map((item, index) => {
-                  const originalIndex = entries.findIndex((e) => e.consumer_number === item.consumer_number);
+                  const originalIndex = entries.findIndex(
+                    (e) => numberKey(e.consumer_number) === numberKey(item.consumer_number)
+                  );
                   // Only the live claim map counts. A stored duplicate flag can
                   // outlive the claim it points to (e.g. after the source bill
                   // was deleted), which kept showing a false scam alert.
@@ -4697,15 +4909,26 @@ export const StaffDayEndSummary: React.FC = () => {
         <div className="print:hidden">
           <BpclReportModal
             isOpen={isBpclModalOpen}
-            onClose={() => setIsBpclModalOpen(false)}
-            agentName={selectedBoy ? selectedBoy.name : 'Delivery Boy'}
-            agentId={selectedBoy?.id}
+            onClose={() => {
+              setIsBpclModalOpen(false);
+              setBpclModalBoy(null);
+            }}
+            agentName={bpclModalTarget ? bpclModalTarget.name : 'Delivery Boy'}
+            agentId={bpclModalTarget?.id}
             reportDate={reportDate}
-            existingReport={activeBpclReport}
+            existingReport={
+              bpclModalTargetNorm ? bpclReportsMap[bpclModalTargetNorm] || null : null
+            }
             onSaved={(newRep) => {
-              setActiveBpclReport(newRep);
               const norm = (newRep.agent_name || '').trim().toUpperCase();
               setBpclReportsMap((prev) => ({ ...prev, [norm]: newRep }));
+              // Only replace the scan view's report when it is the same boy.
+              if (
+                norm &&
+                selectedBoyRef.current?.name.trim().toUpperCase() === norm
+              ) {
+                setActiveBpclReport(newRep);
+              }
             }}
           />
         </div>
@@ -4732,6 +4955,12 @@ export const StaffDayEndSummary: React.FC = () => {
           rosterSummaries={rosterSummaries}
           onReportUpdated={(norm, report) => {
             setBpclReportsMap((prev) => ({ ...prev, [norm]: report }));
+            // The scan view behind this modal must also stop showing bills that
+            // were just cleared; otherwise its pending list stays stale until a
+            // manual refresh.
+            if (selectedBoyRef.current?.name.trim().toUpperCase() === norm) {
+              setActiveBpclReport(report);
+            }
           }}
         />
       )}

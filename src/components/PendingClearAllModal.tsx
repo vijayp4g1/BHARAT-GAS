@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { X, Trash2, Loader2, ListChecks, AlertCircle, Check } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { clearPendingBillsBulk, type BpclBillItem, type BpclReportData } from '../lib/bpclReportService';
+import { numberKey } from '../lib/scanUtils';
 import type { DayEndReportSummary } from '../lib/dayEndService';
 
 interface PendingClearAllModalProps {
@@ -17,7 +18,7 @@ type ClearMode = 'SELECTED' | 'KEEP_SELECTED' | 'ALL';
 type ClearScope = { scope: 'BOY'; boy: string; mode: ClearMode } | { scope: 'ALL'; mode: 'SELECTED' };
 
 const ALL_TAB = '__ALL__';
-const keyOf = (value?: string | null): string => String(value || '').trim().toLowerCase();
+const keyOf = (value?: string | null): string => numberKey(value);
 
 export const PendingClearAllModal: React.FC<PendingClearAllModalProps> = ({
   isOpen,

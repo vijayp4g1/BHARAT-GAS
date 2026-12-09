@@ -33,6 +33,7 @@ import {
 } from '../lib/bpclReportService';
 import type { DayEndEntry } from '../lib/dayEndService';
 import { matchConsumerWithDatabase } from '../lib/consumerMatcher';
+import { numberKey } from '../lib/scanUtils';
 import db from '../lib/db';
 
 interface BpclBillsViewProps {
@@ -110,8 +111,9 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
   const isCheckedDone = report?.checked_done ?? false;
 
   // Bills vs morning load, and how many BPCL online bills are already scanned.
-  const normalizeCons = (value: unknown) =>
-    String(value || '').replace(/\D/g, '').trim();
+  // Use the shared normalizer: BPCL sometimes prints a leading zero while the
+  // scanned receipt/DB row does not, which used to show 0/N online.
+  const normalizeCons = (value: unknown) => numberKey(String(value || ''));
   const billCount = scannedEntries.length;
   const missingBills = loadCount > 0 ? Math.max(0, loadCount - billCount) : 0;
   const extraBills = loadCount > 0 ? Math.max(0, billCount - loadCount) : 0;
@@ -179,14 +181,15 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
   const scannedCashSet = new Set(
     scannedEntries
       .filter((e) => e.payment_mode === 'CASH')
-      .map((e) => e.consumer_number.toLowerCase().trim())
+      .map((e) => numberKey(e.consumer_number))
+      .filter(Boolean)
   );
   const scannedAnySet = new Set(
-    scannedEntries.map((e) => e.consumer_number.toLowerCase().trim())
+    scannedEntries.map((e) => numberKey(e.consumer_number)).filter(Boolean)
   );
 
   const onlineCashConflicts = onlineBills.filter((b) =>
-    scannedCashSet.has(b.consumer_number.toLowerCase().trim())
+    scannedCashSet.has(numberKey(b.consumer_number))
   );
 
   const activeBills = activeTab === 'PENDING' ? pendingBills : onlineBills;
@@ -245,15 +248,18 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
   // while preserving it in online_bills (as Delivery Done) so it's never lost from Xerox online export!
   const handleDeliveredAndClear = async (bill: BpclBillItem) => {
     try {
-      if (onAddBillToScanned) {
-        onAddBillToScanned(bill);
-      }
+      // Save the DB change FIRST. The old order added the bill to the completed
+      // list before the cloud write; when the write failed the bill stayed in
+      // Pending AND appeared as delivered at the same time.
       const updated = await clearPendingBillAndMarkDelivered(
         reportDate,
         agentName,
         bill.consumer_number,
         report?.agent_id
       );
+      if (onAddBillToScanned) {
+        onAddBillToScanned(bill);
+      }
       if (onReportUpdated) {
         onReportUpdated(updated);
       }
@@ -348,7 +354,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
         onConvertBillToOnline(cleanNum);
       }
 
-      setAddedInModalSet((prev) => new Set(prev).add(cleanNum.toLowerCase()));
+      setAddedInModalSet((prev) => new Set(prev).add(numberKey(cleanNum)));
       toast.success(`⚡ Added #${cleanNum} (${entry.consumer_name}) to ${targetType === 'ONLINE' ? 'Online Bills' : 'Pending Bills'}!`);
     } catch (err) {
       console.error(err);
@@ -756,7 +762,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
           </div>
         ) : (
           filteredBills.map((bill, index) => {
-            const cleanConsNo = bill.consumer_number.toLowerCase().trim();
+            const cleanConsNo = numberKey(bill.consumer_number);
             const isScannedAsCash = scannedCashSet.has(cleanConsNo);
             const isScannedAny = scannedAnySet.has(cleanConsNo);
 
@@ -1081,12 +1087,12 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
                       }
 
                       return list.map((entry, idx) => {
-                        const cleanNum = entry.consumer_number.trim().toLowerCase();
+                        const cleanNum = numberKey(entry.consumer_number);
                         const isAlreadyOnline = onlineBills.some(
-                          (b) => b.consumer_number.trim().toLowerCase() === cleanNum
+                          (b) => numberKey(b.consumer_number) === cleanNum
                         );
                         const isAlreadyPending = pendingBills.some(
-                          (b) => b.consumer_number.trim().toLowerCase() === cleanNum
+                          (b) => numberKey(b.consumer_number) === cleanNum
                         );
                         const isAddedThisSession = addedInModalSet.has(cleanNum);
 

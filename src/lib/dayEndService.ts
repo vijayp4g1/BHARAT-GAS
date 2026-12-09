@@ -688,7 +688,10 @@ export async function fetchDayEndReportForAgent(
 }
 
 const normalizeBillKey = (consumerNumber?: string): string =>
-  String(consumerNumber || '').trim().toUpperCase().replace(/\s+/g, '');
+  // Shared normalizer: strips leading zeros (and OCR look-alikes), so a row
+  // stored as "0117231569" and a scanned "117231569" are the same bill instead
+  // of accumulating as two merged entries in the database.
+  numberKey(consumerNumber);
 
 /**
  * Read the stored scanned bills for one (date, agent) pair, from both the
