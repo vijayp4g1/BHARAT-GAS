@@ -2700,6 +2700,32 @@ export const StaffDayEndSummary: React.FC = () => {
       return;
     }
 
+    // If the typed value is a mobile number, add the matching consumer instead
+    // of creating an unverified entry with the phone number as the Cons No.
+    if (!match.found) {
+      const digits = cleanInput.replace(/\D/g, '');
+      if (digits.length >= 10) {
+        const mobileCandidates = await searchConsumers(digits, 10);
+        if (!targetMatches()) return;
+        const wanted = digits.slice(-10);
+        const exactMobileHits = mobileCandidates.filter(
+          (c) => String(c.mobile || '').replace(/\D/g, '').slice(-10) === wanted
+        );
+        if (exactMobileHits.length === 1) {
+          handleSelectSuggestion(exactMobileHits[0]);
+          return;
+        }
+        if (exactMobileHits.length > 1) {
+          setSuggestions(exactMobileHits);
+          setShowSuggestions(true);
+          setSearchMessage(
+            'Multiple consumers share this mobile number. Tap the correct one.'
+          );
+          return;
+        }
+      }
+    }
+
     const otherClaimantUnverified = crossAgentClaimedMap[numberKey(cleanInput)];
     if (otherClaimantUnverified) {
       const notice = formatDuplicateClaimNotice(otherClaimantUnverified, reportDate);
