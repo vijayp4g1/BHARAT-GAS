@@ -166,25 +166,148 @@ async function findConsumerByExactNumber(rawDigits: string, cleanNum: string): P
 
     if (!data) return null;
 
-    const cached: Consumer = {
-      id: data.id,
-      consumer_number: data.consumer_number,
-      consumer_name: data.consumer_name,
-      address: data.address || '',
-      mobile: data.mobile || '',
-      verification_status: 'Verified',
-      created_at: new Date().toISOString(),
-      searchWords: [
-        ...data.consumer_name.toLowerCase().split(/\s+/),
-        data.consumer_number.toLowerCase(),
-      ],
-    };
+    const cached = toCachedConsumer(data);
     await db.consumers.put(cached).catch(() => {});
     return cached;
   } catch (err) {
     console.warn('Remote consumer number lookup error:', err);
     return null;
   }
+}
+
+function toCachedConsumer(row: {
+  id: string;
+  consumer_number: string;
+  consumer_name: string;
+  address?: string | null;
+  mobile?: string | null;
+}): Consumer {
+  return {
+    id: row.id,
+    consumer_number: row.consumer_number,
+    consumer_name: row.consumer_name,
+    address: row.address || '',
+    mobile: row.mobile || '',
+    verification_status: 'Verified',
+    created_at: new Date().toISOString(),
+    searchWords: [
+      ...String(row.consumer_name || '').toLowerCase().split(/\s+/),
+      String(row.consumer_number || '').toLowerCase(),
+    ],
+  };
+}
+
+/**
+ * Search consumers for the Day End / dispatch quick-add box.
+ *
+ * Local IndexedDB is searched first (fast, offline). If the device has not
+ * synced the 33k master — or the number simply is not in the local slice — a
+ * small cloud query fills the gap and caches the rows locally. This is what
+ * makes "type a Cons No and see the customer details" work on a fresh phone.
+ */
+export async function searchConsumers(query: string, limit = 15): Promise<Consumer[]> {
+  const q = String(query || '').trim();
+  if (!q) return [];
+
+  const combined = new Map<string, Consumer>();
+  const add = (consumer: Consumer) => {
+    const key = numberKey(consumer.consumer_number);
+    if (key && !combined.has(key)) combined.set(key, consumer);
+  };
+
+  const isNumeric = /^\d+$/.test(q);
+  const numericQueries = isNumeric
+    ? Array.from(new Set([q, normalizeDigits(q)].filter(Boolean)))
+    : [];
+  const qKey = numberKey(q);
+
+  const finalize = () =>
+    Array.from(combined.values())
+      .sort((a, b) => {
+        if (isNumeric) {
+          // Exact number first, then shorter prefixes, then longer ones.
+          const aExact = numberKey(a.consumer_number) === qKey ? 0 : 1;
+          const bExact = numberKey(b.consumer_number) === qKey ? 0 : 1;
+          if (aExact !== bExact) return aExact - bExact;
+          return (
+            a.consumer_number.length - b.consumer_number.length ||
+            a.consumer_number.localeCompare(b.consumer_number)
+          );
+        }
+        return String(a.consumer_name || '').localeCompare(
+          String(b.consumer_name || '')
+        );
+      })
+      .slice(0, limit);
+
+  // 1. Local cache
+  try {
+    if (isNumeric) {
+      for (const num of numericQueries) {
+        const local = await db.consumers
+          .where('consumer_number')
+          .startsWith(num)
+          .limit(limit)
+          .toArray();
+        local.forEach(add);
+      }
+    } else {
+      const tokens = q.toLowerCase().split(/\s+/).filter((w) => w.length >= 2);
+      if (tokens.length > 0) {
+        const local = await db.consumers
+          .where('searchWords')
+          .anyOfIgnoreCase(tokens)
+          .limit(limit)
+          .toArray();
+        local.forEach(add);
+      }
+    }
+  } catch (err) {
+    console.warn('Local consumer search error:', err);
+  }
+
+  if (combined.size > 0 || !navigator.onLine || q.length < 3) {
+    return finalize();
+  }
+
+  // 2. Cloud fallback for a phone with no/partial local master
+  try {
+    if (isNumeric) {
+      for (const num of numericQueries) {
+        const { data } = await supabase
+          .from('manager_consumer_summary')
+          .select('id, consumer_number, consumer_name, address, mobile')
+          .like('consumer_number', `${num}%`)
+          .limit(limit);
+
+        if (Array.isArray(data)) {
+          data.forEach((row) => {
+            const cached = toCachedConsumer(row);
+            add(cached);
+            void db.consumers.put(cached).catch(() => {});
+          });
+        }
+      }
+    } else {
+      const { data } = await supabase
+        .from('manager_consumer_summary')
+        .select('id, consumer_number, consumer_name, address, mobile')
+        .ilike('consumer_name', `%${q}%`)
+        .limit(limit);
+
+      if (Array.isArray(data)) {
+        data.forEach((row) => {
+          const cached = toCachedConsumer(row);
+          add(cached);
+          void db.consumers.put(cached).catch(() => {});
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('Cloud consumer search error:', err);
+  }
+
+  return finalize();
 }
 
 export interface AmbiguousConsumerMatch {

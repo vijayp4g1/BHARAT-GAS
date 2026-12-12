@@ -41,7 +41,7 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { LiveCameraScannerModal } from '../components/LiveCameraScannerModal';
-import { matchConsumerWithDatabase } from '../lib/consumerMatcher';
+import { matchConsumerWithDatabase, searchConsumers } from '../lib/consumerMatcher';
 import { numberKey } from '../lib/scanUtils';
 import { isCurrentStaffOrManager, refreshCurrentStaffPermission } from '../lib/staffAuth';
 import { isDayLocked, unlockDay } from '../lib/dayLock';
@@ -1068,6 +1068,7 @@ export const StaffDayEndSummary: React.FC = () => {
   const [suggestions, setSuggestions] = useState<Consumer[]>([]);
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
+  const [searchMessage, setSearchMessage] = useState<string>('');
   const searchContainerRef = useRef<HTMLDivElement>(null);
 
   // Supervisor Contact (Optional WhatsApp share)
@@ -2535,51 +2536,41 @@ export const StaffDayEndSummary: React.FC = () => {
     toast(`Viewing Date: ${newDate}`, { icon: '📅' });
   };
 
-  // 8. Search Auto-complete against Dexie (33k+ consumers)
+  // 8. Search Auto-complete: local Dexie first, with a cloud fallback so a
+  // number/name still resolves on a phone that has not synced the 33k master.
   useEffect(() => {
-    const query = singleInput.trim().toLowerCase();
+    const query = singleInput.trim();
     if (!query || query.length < 2) {
       setSuggestions([]);
       setShowSuggestions(false);
+      setSearchMessage('');
       return;
     }
 
     let alive = true;
     const timer = setTimeout(async () => {
       setIsSearching(true);
+      setSearchMessage('');
       try {
-        const combinedMap = new Map<string, Consumer>();
-        const isNumeric = /^\d+$/.test(query);
-
-        if (isNumeric) {
-          const localMatches = await db.consumers
-            .where('consumer_number')
-            .startsWith(query)
-            .limit(25)
-            .toArray();
-          localMatches.forEach((item) => combinedMap.set(item.consumer_number, item));
-        } else {
-          const nameTokens = query.split(/\s+/).filter((w) => w.length >= 2);
-          if (nameTokens.length > 0) {
-            const nameMatches = await db.consumers
-              .where('searchWords')
-              .anyOfIgnoreCase(nameTokens)
-              .limit(30)
-              .toArray();
-            nameMatches.forEach((item) => combinedMap.set(item.consumer_number, item));
-          }
-        }
-
+        const results = await searchConsumers(query, 15);
         if (!alive) return;
-        const valid = Array.from(combinedMap.values());
-        setSuggestions(valid.slice(0, 15));
-        setShowSuggestions(valid.length > 0);
+        setSuggestions(results);
+        setShowSuggestions(true);
+        setSearchMessage(
+          results.length === 0
+            ? 'No matching consumer found. If this phone has never synced the customer master, resync it from Manager Dashboard or Agent Search.'
+            : ''
+        );
       } catch (err) {
         console.error('Search error:', err);
+        if (!alive) return;
+        setSuggestions([]);
+        setShowSuggestions(true);
+        setSearchMessage('Search failed. Check your connection and try again.');
       } finally {
         if (alive) setIsSearching(false);
       }
-    }, 40);
+    }, 150);
 
     return () => {
       alive = false;
@@ -4760,10 +4751,17 @@ export const StaffDayEndSummary: React.FC = () => {
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
+                      inputMode="text"
+                      enterKeyHint="search"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      spellCheck={false}
                       value={singleInput}
                       onChange={(e) => setSingleInput(e.target.value)}
                       onFocus={() => {
-                        if (suggestions.length > 0) setShowSuggestions(true);
+                        if (suggestions.length > 0 || searchMessage) {
+                          setShowSuggestions(true);
+                        }
                       }}
                       placeholder="Search consumer number or customer name..."
                       className="w-full pl-9 pr-8 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-600 font-medium text-slate-800"
@@ -4775,6 +4773,7 @@ export const StaffDayEndSummary: React.FC = () => {
                           setSingleInput('');
                           setSuggestions([]);
                           setShowSuggestions(false);
+                          setSearchMessage('');
                         }}
                         className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
                       >
@@ -4794,41 +4793,56 @@ export const StaffDayEndSummary: React.FC = () => {
                 </form>
 
                 {/* Suggestions Dropdown */}
-                {showSuggestions && suggestions.length > 0 && (
+                {showSuggestions && (suggestions.length > 0 || searchMessage) && (
                   <div className="absolute left-0 right-0 top-full mt-1.5 bg-white border border-blue-100 rounded-2xl shadow-2xl z-50 max-h-72 overflow-y-auto divide-y divide-slate-100 ring-1 ring-slate-900/5">
-                    <div className="px-3 py-1.5 bg-slate-50 text-[11px] font-semibold text-slate-500 flex items-center justify-between sticky top-0 border-b border-slate-100">
-                      <span>Matches ({suggestions.length})</span>
-                      <span className="text-[10px] text-blue-600 font-semibold">Tap to add</span>
-                    </div>
-                    {suggestions.map((item) => (
-                      <div
-                        key={item.consumer_number}
-                        onClick={() => handleSelectSuggestion(item)}
-                        className="p-3 hover:bg-blue-50/80 cursor-pointer transition-colors flex items-center justify-between group"
-                      >
-                        <div className="min-w-0 pr-2">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="font-bold text-sm text-blue-900 font-mono">
-                              #{item.consumer_number}
-                            </span>
-                            <span className="font-semibold text-xs text-slate-800">
-                              {item.consumer_name}
-                            </span>
-                            {item.cylinder_type === '10KG_LITE' && (
-                              <span className="text-[9px] bg-purple-600 text-white font-bold px-1.5 py-0.5 rounded-md">
-                                10kg Lite
-                              </span>
-                            )}
-                          </div>
-                          {item.address && (
-                            <p className="text-[11px] text-slate-500 truncate max-w-xs flex items-center gap-1 mt-0.5">
-                              <MapPin className="w-3 h-3 text-slate-400 shrink-0" /> {item.address}
-                            </p>
-                          )}
+                    {suggestions.length > 0 ? (
+                      <>
+                        <div className="px-3 py-1.5 bg-slate-50 text-[11px] font-semibold text-slate-500 flex items-center justify-between sticky top-0 border-b border-slate-100">
+                          <span>Matches ({suggestions.length})</span>
+                          <span className="text-[10px] text-blue-600 font-semibold">Tap to add</span>
                         </div>
-                        <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-blue-600 transition-colors shrink-0" />
+                        {suggestions.map((item) => (
+                          <div
+                            key={item.consumer_number}
+                            onClick={() => handleSelectSuggestion(item)}
+                            className="p-3 hover:bg-blue-50/80 cursor-pointer transition-colors flex items-center justify-between group"
+                          >
+                            <div className="min-w-0 pr-2">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="font-bold text-sm text-blue-900 font-mono">
+                                  #{item.consumer_number}
+                                </span>
+                                <span className="font-semibold text-xs text-slate-800">
+                                  {item.consumer_name}
+                                </span>
+                                {item.cylinder_type === '10KG_LITE' && (
+                                  <span className="text-[9px] bg-purple-600 text-white font-bold px-1.5 py-0.5 rounded-md">
+                                    10kg Lite
+                                  </span>
+                                )}
+                              </div>
+                              {item.address && (
+                                <p className="text-[11px] text-slate-500 truncate max-w-xs flex items-center gap-1 mt-0.5">
+                                  <MapPin className="w-3 h-3 text-slate-400 shrink-0" /> {item.address}
+                                </p>
+                              )}
+                            </div>
+                            <ChevronRight className="w-4 h-4 text-slate-300 group-hover:text-blue-600 transition-colors shrink-0" />
+                          </div>
+                        ))}
+                      </>
+                    ) : (
+                      <div className="px-3 py-3 text-[11px] text-slate-600">
+                        <div className="flex items-center gap-1.5 font-bold text-amber-700">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          <span>No matching consumer found</span>
+                        </div>
+                        <p className="mt-1 leading-snug">{searchMessage}</p>
+                        <p className="mt-1 text-[10px] text-slate-400">
+                          You can still tap Add to look up the exact number.
+                        </p>
                       </div>
-                    ))}
+                    )}
                   </div>
                 )}
               </div>
