@@ -1328,9 +1328,22 @@ export async function deleteBpclBill(
   const updatedPending = billType === 'PENDING'
     ? current.pending_bills.filter((b) => b.consumer_number.trim().toLowerCase() !== cleanNum)
     : current.pending_bills;
-  const updatedOnline = billType === 'ONLINE'
+  let updatedOnline = billType === 'ONLINE'
     ? current.online_bills.filter((b) => b.consumer_number.trim().toLowerCase() !== cleanNum)
     : current.online_bills;
+
+  // An online-paid bill also sits in online_bills with a status like
+  // "Online Paid - Pending". If we only remove the raw pending block, the
+  // sanitizer re-adds the online copy from online_bills and its Pending status
+  // makes the parser put it back into the pending list. Mark the surviving
+  // online copy as delivered so the deletion sticks everywhere.
+  if (billType === 'PENDING') {
+    updatedOnline = updatedOnline.map((b) =>
+      b.consumer_number.trim().toLowerCase() === cleanNum
+        ? { ...b, status: 'Online Bill (Delivery Done)' }
+        : b
+    );
+  }
 
   let updatedRawText = removeBillFromRawText(current.raw_text, consumerNumber, billType);
 
@@ -1513,14 +1526,35 @@ export async function clearPendingBillsBulk(params: {
     (b) => !targets.has(b.consumer_number.trim().toLowerCase())
   );
 
-  // Intentionally NOT modified: online bills stay exactly as they are.
-  const updatedOnline = current.online_bills;
+  // Online bills are preserved, but an online-paid bill that was in the
+  // cleared pending set must now be marked delivered. Otherwise the sanitizer
+  // re-adds its online copy with a "...Pending" status and the report counts it
+  // as pending again.
+  const updatedOnline = current.online_bills.map((b) =>
+    targets.has(b.consumer_number.trim().toLowerCase())
+      ? { ...b, status: 'Online Bill (Delivery Done)' }
+      : b
+  );
 
   // Remove each cleared bill from the pending section of the stored report text,
-  // then run the consistency guard so a later paste/update cannot resurrect them.
+  // then mark the surviving online copy as delivered so a later paste/update
+  // cannot resurrect it as pending.
   let updatedRawText = current.raw_text;
   for (const bill of cleared) {
     updatedRawText = removeBillFromRawText(updatedRawText, bill.consumer_number, 'PENDING');
+  }
+  for (const bill of cleared) {
+    const key = bill.consumer_number.trim().toLowerCase();
+    const stillOnline = updatedOnline.some(
+      (b) => b.consumer_number.trim().toLowerCase() === key
+    );
+    if (stillOnline) {
+      updatedRawText = markBillStatusInRawText(
+        updatedRawText,
+        bill.consumer_number,
+        'Online Bill (Delivery Done)'
+      );
+    }
   }
   updatedRawText = sanitizeRawTextWithActiveBills(
     updatedRawText,

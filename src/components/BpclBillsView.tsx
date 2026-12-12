@@ -282,7 +282,7 @@ export const BpclBillsView: React.FC<BpclBillsViewProps> = ({
       if (onReportUpdated) {
         onReportUpdated(updated);
       }
-      toast.success(`Deleted #${bill.consumer_number} from ${bill.type.toLowerCase()} list`);
+      toast.success(`Deleted #${bill.consumer_number} from the BPCL ${bill.type.toLowerCase()} list & report text`);
     } catch {
       toast.error('Failed to delete bill');
     }

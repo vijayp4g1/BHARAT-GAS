@@ -123,14 +123,32 @@ export const BpclReportModal: React.FC<BpclReportModalProps> = ({
     wasOpenRef.current = true;
 
     // An automatic update reload or an accidental refresh must not lose a
-    // pasted report. Restore the per-boy/date draft before falling back to the
-    // stored cloud report.
+    // pasted report. Restore the per-boy/date draft ONLY when it is newer than
+    // the saved report. Deleting/clearing a BPCL bill writes a newer report; an
+    // older draft must not restore the deleted bill when the modal reopens.
+    const reportUpdatedMs = existingReport?.updated_at
+      ? new Date(existingReport.updated_at).getTime()
+      : 0;
     const draft = readPasteDraft(reportDate, agentName);
-    if (draft && draft.rawText.trim()) {
+    const draftIsNewer = Boolean(draft && draft.at > reportUpdatedMs);
+
+    if (draft && draft.rawText.trim() && draftIsNewer) {
       setRawText(draft.rawText);
       setMarkCheckedDone(draft.markCheckedDone);
       toast('Restored your unsaved paste', { icon: '📋', id: 'bpcl-paste-restored' });
       return;
+    }
+
+    if (draft) {
+      // The saved report changed after this draft (a deleted/cleared bill, or
+      // another device saved). Keep the report authoritative.
+      clearPasteDraft(reportDate, agentName);
+      if (draft.rawText.trim()) {
+        toast('Discarded an older unsaved paste because the BPCL report changed', {
+          icon: 'ℹ️',
+          id: 'bpcl-draft-stale',
+        });
+      }
     }
 
     setRawText(
