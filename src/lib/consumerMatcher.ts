@@ -219,6 +219,9 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
   const numericQueries = isNumeric
     ? Array.from(new Set([q, normalizeDigits(q)].filter(Boolean)))
     : [];
+  const nameTokens = isNumeric
+    ? []
+    : q.toLowerCase().split(/\s+/).filter((w) => w.length >= 2);
   const qKey = numberKey(q);
 
   const finalize = () =>
@@ -252,11 +255,10 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
         local.forEach(add);
       }
     } else {
-      const tokens = q.toLowerCase().split(/\s+/).filter((w) => w.length >= 2);
-      if (tokens.length > 0) {
+      if (nameTokens.length > 0) {
         const local = await db.consumers
           .where('searchWords')
-          .anyOfIgnoreCase(tokens)
+          .anyOfIgnoreCase(nameTokens)
           .limit(limit)
           .toArray();
         local.forEach(add);
@@ -289,18 +291,24 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
         }
       }
     } else {
-      const { data } = await supabase
-        .from('manager_consumer_summary')
-        .select('id, consumer_number, consumer_name, address, mobile')
-        .ilike('consumer_name', `%${q}%`)
-        .limit(limit);
+      if (nameTokens.length > 0) {
+        let nameQuery = supabase
+          .from('manager_consumer_summary')
+          .select('id, consumer_number, consumer_name, address, mobile');
 
-      if (Array.isArray(data)) {
-        data.forEach((row) => {
-          const cached = toCachedConsumer(row);
-          add(cached);
-          void db.consumers.put(cached).catch(() => {});
-        });
+        for (const token of nameTokens) {
+          nameQuery = nameQuery.ilike('consumer_name', `%${token}%`);
+        }
+
+        const { data } = await nameQuery.limit(limit);
+
+        if (Array.isArray(data)) {
+          data.forEach((row) => {
+            const cached = toCachedConsumer(row);
+            add(cached);
+            void db.consumers.put(cached).catch(() => {});
+          });
+        }
       }
     }
   } catch (err) {
