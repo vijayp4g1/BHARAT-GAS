@@ -223,14 +223,20 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
     ? []
     : q.toLowerCase().split(/\s+/).filter((w) => w.length >= 2);
   const qKey = numberKey(q);
+  const qDigits = q.replace(/\D/g, '');
+  const digitsOnly = (v: unknown) => String(v || '').replace(/\D/g, '');
+
+  const isExactHit = (consumer: Consumer) =>
+    numberKey(consumer.consumer_number) === qKey ||
+    (qDigits.length > 0 && digitsOnly(consumer.mobile) === qDigits);
 
   const finalize = () =>
     Array.from(combined.values())
       .sort((a, b) => {
         if (isNumeric) {
-          // Exact number first, then shorter prefixes, then longer ones.
-          const aExact = numberKey(a.consumer_number) === qKey ? 0 : 1;
-          const bExact = numberKey(b.consumer_number) === qKey ? 0 : 1;
+          // Exact consumer number or mobile first, then shorter prefixes.
+          const aExact = isExactHit(a) ? 0 : 1;
+          const bExact = isExactHit(b) ? 0 : 1;
           if (aExact !== bExact) return aExact - bExact;
           return (
             a.consumer_number.length - b.consumer_number.length ||
@@ -247,12 +253,19 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
   try {
     if (isNumeric) {
       for (const num of numericQueries) {
-        const local = await db.consumers
+        const byNumber = await db.consumers
           .where('consumer_number')
           .startsWith(num)
           .limit(limit)
           .toArray();
-        local.forEach(add);
+        byNumber.forEach(add);
+
+        const byMobile = await db.consumers
+          .where('mobile')
+          .startsWith(num)
+          .limit(limit)
+          .toArray();
+        byMobile.forEach(add);
       }
     } else {
       if (nameTokens.length > 0) {
@@ -276,19 +289,25 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
   try {
     if (isNumeric) {
       for (const num of numericQueries) {
-        const { data } = await supabase
+        // Consumer number prefix
+        const { data: byNumber } = await supabase
           .from('manager_consumer_summary')
           .select('id, consumer_number, consumer_name, address, mobile')
           .like('consumer_number', `${num}%`)
           .limit(limit);
 
-        if (Array.isArray(data)) {
-          data.forEach((row) => {
-            const cached = toCachedConsumer(row);
-            add(cached);
-            void db.consumers.put(cached).catch(() => {});
-          });
-        }
+        // Mobile can be stored with +91 / spacing, so match anywhere in it.
+        const { data: byMobile } = await supabase
+          .from('manager_consumer_summary')
+          .select('id, consumer_number, consumer_name, address, mobile')
+          .like('mobile', `%${num}%`)
+          .limit(limit);
+
+        [...(byNumber || []), ...(byMobile || [])].forEach((row) => {
+          const cached = toCachedConsumer(row);
+          add(cached);
+          void db.consumers.put(cached).catch(() => {});
+        });
       }
     } else {
       if (nameTokens.length > 0) {

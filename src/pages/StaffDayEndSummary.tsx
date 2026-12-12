@@ -1069,10 +1069,6 @@ export const StaffDayEndSummary: React.FC = () => {
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
   const [searchMessage, setSearchMessage] = useState<string>('');
-  // Consumer numbers are the primary search; open the dialer/number keypad by
-  // default and let the operator switch to letters for a name search.
-  const [searchKeyboardMode, setSearchKeyboardMode] = useState<'number' | 'text'>('number');
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const searchContainerRef = useRef<HTMLDivElement>(null);
 
   // Supervisor Contact (Optional WhatsApp share)
@@ -2583,13 +2579,6 @@ export const StaffDayEndSummary: React.FC = () => {
   }, [singleInput]);
 
   // 9. Select Consumer from Suggestion
-  const toggleSearchKeyboardMode = () => {
-    setSearchKeyboardMode((mode) => (mode === 'number' ? 'text' : 'number'));
-    // Changing type/inputMode does not refresh an already-open mobile keyboard;
-    // briefly refocus the field so the dialer/letters keypad switches.
-    window.setTimeout(() => searchInputRef.current?.focus(), 0);
-  };
-
   const handleSelectSuggestion = (consumer: Consumer) => {
     const consumerKey = numberKey(consumer.consumer_number);
     if (entriesRef.current.some((e) => numberKey(e.consumer_number) === consumerKey)) {
@@ -4761,9 +4750,8 @@ export const StaffDayEndSummary: React.FC = () => {
                   <div className="relative flex-1">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
-                      ref={searchInputRef}
-                      type={searchKeyboardMode === 'number' ? 'tel' : 'text'}
-                      inputMode={searchKeyboardMode === 'number' ? 'tel' : 'text'}
+                      type="tel"
+                      inputMode="tel"
                       enterKeyHint="search"
                       autoComplete="off"
                       autoCorrect="off"
@@ -4775,11 +4763,7 @@ export const StaffDayEndSummary: React.FC = () => {
                           setShowSuggestions(true);
                         }
                       }}
-                      placeholder={
-                        searchKeyboardMode === 'number'
-                          ? 'Consumer number...'
-                          : 'Customer name...'
-                      }
+                      placeholder="Consumer no or mobile no..."
                       className="w-full pl-9 pr-8 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-600 font-medium text-slate-800"
                     />
                     {singleInput && (
@@ -4800,18 +4784,6 @@ export const StaffDayEndSummary: React.FC = () => {
                       <Loader2 className="w-4 h-4 text-blue-600 animate-spin absolute right-8 top-1/2 -translate-y-1/2" />
                     )}
                   </div>
-                  <button
-                    type="button"
-                    onClick={toggleSearchKeyboardMode}
-                    title={
-                      searchKeyboardMode === 'number'
-                        ? 'Switch to letters (search by customer name)'
-                        : 'Switch to numbers (search by consumer number)'
-                    }
-                    className="shrink-0 px-2.5 rounded-2xl bg-slate-100 hover:bg-slate-200 border border-slate-200 text-slate-700 text-[11px] font-black transition-all active:scale-95"
-                  >
-                    {searchKeyboardMode === 'number' ? 'ABC' : '123'}
-                  </button>
                   <button
                     type="submit"
                     className="bg-blue-600 text-white px-4 py-2.5 rounded-2xl text-sm font-bold hover:bg-blue-700 active:scale-95 transition-all flex items-center gap-1 shrink-0 shadow-md shadow-blue-600/20"
@@ -4852,6 +4824,11 @@ export const StaffDayEndSummary: React.FC = () => {
                               {item.address && (
                                 <p className="text-[11px] text-slate-500 truncate max-w-xs flex items-center gap-1 mt-0.5">
                                   <MapPin className="w-3 h-3 text-slate-400 shrink-0" /> {item.address}
+                                </p>
+                              )}
+                              {item.mobile && (
+                                <p className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                  📱 {item.mobile}
                                 </p>
                               )}
                             </div>
