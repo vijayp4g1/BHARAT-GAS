@@ -1069,6 +1069,8 @@ export const StaffDayEndSummary: React.FC = () => {
   const [isSearching, setIsSearching] = useState<boolean>(false);
   const [showSuggestions, setShowSuggestions] = useState<boolean>(false);
   const [searchMessage, setSearchMessage] = useState<string>('');
+  // Separate search fields: consumer number and mobile number.
+  const [searchField, setSearchField] = useState<'consumer' | 'mobile'>('consumer');
   const searchContainerRef = useRef<HTMLDivElement>(null);
 
   // Supervisor Contact (Optional WhatsApp share)
@@ -2552,7 +2554,7 @@ export const StaffDayEndSummary: React.FC = () => {
       setIsSearching(true);
       setSearchMessage('');
       try {
-        const results = await searchConsumers(query, 15);
+        const results = await searchConsumers(query, 15, searchField);
         if (!alive) return;
         setSuggestions(results);
         setShowSuggestions(true);
@@ -2576,7 +2578,7 @@ export const StaffDayEndSummary: React.FC = () => {
       alive = false;
       clearTimeout(timer);
     };
-  }, [singleInput]);
+  }, [singleInput, searchField]);
 
   // 9. Select Consumer from Suggestion
   const handleSelectSuggestion = (consumer: Consumer) => {
@@ -2634,6 +2636,38 @@ export const StaffDayEndSummary: React.FC = () => {
     const targetMatches = () =>
       (selectedBoyRef.current?.name.trim().toUpperCase() || '') === targetNorm &&
       reportDateRef.current === targetDate;
+
+    // Mobile mode searches ONLY mobile numbers; never treat the phone number
+    // as a consumer number.
+    if (searchField === 'mobile') {
+      const digits = cleanInput.replace(/\D/g, '');
+      if (digits.length < 10) {
+        toast.error('Enter a 10-digit mobile number.');
+        return;
+      }
+      const mobileCandidates = await searchConsumers(digits.slice(-10), 10, 'mobile');
+      if (!targetMatches()) return;
+      const wanted = digits.slice(-10);
+      const exactMobileHits = mobileCandidates.filter(
+        (c) => String(c.mobile || '').replace(/\D/g, '').slice(-10) === wanted
+      );
+      if (exactMobileHits.length === 1) {
+        handleSelectSuggestion(exactMobileHits[0]);
+        return;
+      }
+      if (exactMobileHits.length > 1) {
+        setSuggestions(exactMobileHits);
+        setShowSuggestions(true);
+        setSearchMessage(
+          'Multiple consumers share this mobile number. Tap the correct one.'
+        );
+        return;
+      }
+      toast.error(
+        'No consumer found for this mobile number. Check the number or switch to Consumer No.'
+      );
+      return;
+    }
 
     if (entriesRef.current.some((e) => numberKey(e.consumer_number) === cleanKey)) {
       toast.error('Consumer number already added');
@@ -2698,32 +2732,6 @@ export const StaffDayEndSummary: React.FC = () => {
       setShowSuggestions(false);
       toast.success(`Added #${match.consumer_number} (${match.consumer_name})`);
       return;
-    }
-
-    // If the typed value is a mobile number, add the matching consumer instead
-    // of creating an unverified entry with the phone number as the Cons No.
-    if (!match.found) {
-      const digits = cleanInput.replace(/\D/g, '');
-      if (digits.length >= 10) {
-        const mobileCandidates = await searchConsumers(digits, 10);
-        if (!targetMatches()) return;
-        const wanted = digits.slice(-10);
-        const exactMobileHits = mobileCandidates.filter(
-          (c) => String(c.mobile || '').replace(/\D/g, '').slice(-10) === wanted
-        );
-        if (exactMobileHits.length === 1) {
-          handleSelectSuggestion(exactMobileHits[0]);
-          return;
-        }
-        if (exactMobileHits.length > 1) {
-          setSuggestions(exactMobileHits);
-          setShowSuggestions(true);
-          setSearchMessage(
-            'Multiple consumers share this mobile number. Tap the correct one.'
-          );
-          return;
-        }
-      }
     }
 
     const otherClaimantUnverified = crossAgentClaimedMap[numberKey(cleanInput)];
@@ -4771,7 +4779,46 @@ export const StaffDayEndSummary: React.FC = () => {
           {/* Input Section Card */}
           <div className="bg-white rounded-3xl p-3.5 shadow-sm border border-slate-200">
             {inputMode === 'single' ? (
-              <div className="relative" ref={searchContainerRef}>
+              <div>
+                <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl mb-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (searchField === 'consumer') return;
+                      setSearchField('consumer');
+                      setSingleInput('');
+                      setSuggestions([]);
+                      setShowSuggestions(false);
+                      setSearchMessage('');
+                    }}
+                    className={`py-1.5 rounded-lg text-[11px] font-black transition-all ${
+                      searchField === 'consumer'
+                        ? 'bg-white text-blue-700 shadow-sm'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Consumer No
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (searchField === 'mobile') return;
+                      setSearchField('mobile');
+                      setSingleInput('');
+                      setSuggestions([]);
+                      setShowSuggestions(false);
+                      setSearchMessage('');
+                    }}
+                    className={`py-1.5 rounded-lg text-[11px] font-black transition-all ${
+                      searchField === 'mobile'
+                        ? 'bg-white text-blue-700 shadow-sm'
+                        : 'text-slate-500 hover:text-slate-800'
+                    }`}
+                  >
+                    Mobile No
+                  </button>
+                </div>
+                <div className="relative" ref={searchContainerRef}>
                 <form onSubmit={handleAddSingle} className="flex gap-2">
                   <div className="relative flex-1">
                     <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -4789,7 +4836,11 @@ export const StaffDayEndSummary: React.FC = () => {
                           setShowSuggestions(true);
                         }
                       }}
-                      placeholder="Consumer no or mobile no..."
+                      placeholder={
+                        searchField === 'consumer'
+                          ? 'Consumer number...'
+                          : 'Mobile number...'
+                      }
                       className="w-full pl-9 pr-8 py-2.5 text-sm bg-slate-50 border border-slate-200 rounded-2xl focus:outline-none focus:ring-2 focus:ring-blue-600 font-medium text-slate-800"
                     />
                     {singleInput && (
@@ -4870,12 +4921,15 @@ export const StaffDayEndSummary: React.FC = () => {
                         </div>
                         <p className="mt-1 leading-snug">{searchMessage}</p>
                         <p className="mt-1 text-[10px] text-slate-400">
-                          You can still tap Add to look up the exact number.
+                          {searchField === 'consumer'
+                            ? 'You can still tap Add to look up the exact number.'
+                            : 'Enter the 10-digit mobile number exactly.'}
                         </p>
                       </div>
                     )}
                   </div>
                 )}
+                </div>
               </div>
             ) : (
               <div>

@@ -205,7 +205,13 @@ function toCachedConsumer(row: {
  * small cloud query fills the gap and caches the rows locally. This is what
  * makes "type a Cons No and see the customer details" work on a fresh phone.
  */
-export async function searchConsumers(query: string, limit = 15): Promise<Consumer[]> {
+export type ConsumerSearchField = 'consumer' | 'mobile' | 'both';
+
+export async function searchConsumers(
+  query: string,
+  limit = 15,
+  field: ConsumerSearchField = 'both'
+): Promise<Consumer[]> {
   const q = String(query || '').trim();
   if (!q) return [];
 
@@ -216,25 +222,42 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
   };
 
   const isNumeric = /^\d+$/.test(q);
-  const numericQueries = isNumeric
-    ? Array.from(new Set([q, normalizeDigits(q)].filter(Boolean)))
-    : [];
-  const nameTokens = isNumeric
-    ? []
-    : q.toLowerCase().split(/\s+/).filter((w) => w.length >= 2);
-  const qKey = numberKey(q);
+  // The dedicated Consumer No / Mobile No modes only accept digits.
+  if (field !== 'both' && !isNumeric) return [];
+
   const qDigits = q.replace(/\D/g, '');
+  const numericQueries = isNumeric
+    ? Array.from(
+        new Set(
+          (field === 'mobile'
+            ? [q, qDigits, qDigits.slice(-10)]
+            : [q, normalizeDigits(q)]
+          ).filter(Boolean)
+        )
+      )
+    : [];
+  const nameTokens =
+    !isNumeric && field === 'both'
+      ? q.toLowerCase().split(/\s+/).filter((w) => w.length >= 2)
+      : [];
+  const qKey = numberKey(q);
   const digitsOnly = (v: unknown) => String(v || '').replace(/\D/g, '');
 
-  const isExactHit = (consumer: Consumer) =>
-    numberKey(consumer.consumer_number) === qKey ||
-    (qDigits.length > 0 && digitsOnly(consumer.mobile) === qDigits);
+  const isExactHit = (consumer: Consumer) => {
+    const numberHit = numberKey(consumer.consumer_number) === qKey;
+    const mobileHit =
+      qDigits.length > 0 &&
+      digitsOnly(consumer.mobile).slice(-10) === qDigits.slice(-10);
+    if (field === 'consumer') return numberHit;
+    if (field === 'mobile') return mobileHit;
+    return numberHit || mobileHit;
+  };
 
   const finalize = () =>
     Array.from(combined.values())
       .sort((a, b) => {
         if (isNumeric) {
-          // Exact consumer number or mobile first, then shorter prefixes.
+          // Exact match first, then shorter consumer numbers.
           const aExact = isExactHit(a) ? 0 : 1;
           const bExact = isExactHit(b) ? 0 : 1;
           if (aExact !== bExact) return aExact - bExact;
@@ -253,29 +276,30 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
   try {
     if (isNumeric) {
       for (const num of numericQueries) {
-        const byNumber = await db.consumers
-          .where('consumer_number')
-          .startsWith(num)
-          .limit(limit)
-          .toArray();
-        byNumber.forEach(add);
-
-        const byMobile = await db.consumers
-          .where('mobile')
-          .startsWith(num)
-          .limit(limit)
-          .toArray();
-        byMobile.forEach(add);
+        if (field !== 'mobile') {
+          const byNumber = await db.consumers
+            .where('consumer_number')
+            .startsWith(num)
+            .limit(limit)
+            .toArray();
+          byNumber.forEach(add);
+        }
+        if (field !== 'consumer') {
+          const byMobile = await db.consumers
+            .where('mobile')
+            .startsWith(num)
+            .limit(limit)
+            .toArray();
+          byMobile.forEach(add);
+        }
       }
-    } else {
-      if (nameTokens.length > 0) {
-        const local = await db.consumers
-          .where('searchWords')
-          .anyOfIgnoreCase(nameTokens)
-          .limit(limit)
-          .toArray();
-        local.forEach(add);
-      }
+    } else if (nameTokens.length > 0) {
+      const local = await db.consumers
+        .where('searchWords')
+        .anyOfIgnoreCase(nameTokens)
+        .limit(limit)
+        .toArray();
+      local.forEach(add);
     }
   } catch (err) {
     console.warn('Local consumer search error:', err);
@@ -289,45 +313,52 @@ export async function searchConsumers(query: string, limit = 15): Promise<Consum
   try {
     if (isNumeric) {
       for (const num of numericQueries) {
-        // Consumer number prefix
-        const { data: byNumber } = await supabase
-          .from('manager_consumer_summary')
-          .select('id, consumer_number, consumer_name, address, mobile')
-          .like('consumer_number', `${num}%`)
-          .limit(limit);
+        if (field !== 'mobile') {
+          const { data: byNumber } = await supabase
+            .from('manager_consumer_summary')
+            .select('id, consumer_number, consumer_name, address, mobile')
+            .like('consumer_number', `${num}%`)
+            .limit(limit);
 
-        // Mobile can be stored with +91 / spacing, so match anywhere in it.
-        const { data: byMobile } = await supabase
-          .from('manager_consumer_summary')
-          .select('id, consumer_number, consumer_name, address, mobile')
-          .like('mobile', `%${num}%`)
-          .limit(limit);
-
-        [...(byNumber || []), ...(byMobile || [])].forEach((row) => {
-          const cached = toCachedConsumer(row);
-          add(cached);
-          void db.consumers.put(cached).catch(() => {});
-        });
-      }
-    } else {
-      if (nameTokens.length > 0) {
-        let nameQuery = supabase
-          .from('manager_consumer_summary')
-          .select('id, consumer_number, consumer_name, address, mobile');
-
-        for (const token of nameTokens) {
-          nameQuery = nameQuery.ilike('consumer_name', `%${token}%`);
-        }
-
-        const { data } = await nameQuery.limit(limit);
-
-        if (Array.isArray(data)) {
-          data.forEach((row) => {
+          (byNumber || []).forEach((row) => {
             const cached = toCachedConsumer(row);
             add(cached);
             void db.consumers.put(cached).catch(() => {});
           });
         }
+
+        if (field !== 'consumer') {
+          // Mobile can be stored with +91 / spacing, so match anywhere in it.
+          const { data: byMobile } = await supabase
+            .from('manager_consumer_summary')
+            .select('id, consumer_number, consumer_name, address, mobile')
+            .like('mobile', `%${num}%`)
+            .limit(limit);
+
+          (byMobile || []).forEach((row) => {
+            const cached = toCachedConsumer(row);
+            add(cached);
+            void db.consumers.put(cached).catch(() => {});
+          });
+        }
+      }
+    } else if (nameTokens.length > 0) {
+      let nameQuery = supabase
+        .from('manager_consumer_summary')
+        .select('id, consumer_number, consumer_name, address, mobile');
+
+      for (const token of nameTokens) {
+        nameQuery = nameQuery.ilike('consumer_name', `%${token}%`);
+      }
+
+      const { data } = await nameQuery.limit(limit);
+
+      if (Array.isArray(data)) {
+        data.forEach((row) => {
+          const cached = toCachedConsumer(row);
+          add(cached);
+          void db.consumers.put(cached).catch(() => {});
+        });
       }
     }
   } catch (err) {
